@@ -1,0 +1,5 @@
+/target
+/notes/
+/scripts/simdjson-bench/tanuki_ref/target/
+**/*.rs.bk
+.DS_Store

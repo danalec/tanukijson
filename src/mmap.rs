@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Zero-dependency OS memory mapping, bounded file descriptor pooling, and coalesced extent reads.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io;
+#[cfg(unix)]
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Memory-access hint passed to POSIX `madvise` when mapping a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmapAdvice {
+    /// Sequential forward scan (`MADV_SEQUENTIAL`).
+    Sequential,
+    /// Random extent / index access (`MADV_RANDOM`).
+    Random,
+}
+
+#[cfg(unix)]
+mod unix_ffi {
+    use std::ffi::c_void;
+
+    pub const PROT_READ: i32 = 1;
+    pub const MAP_PRIVATE: i32 = 2;
+    pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const MADV_RANDOM: i32 = 1;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const MADV_SEQUENTIAL: i32 = 2;
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub const MADV_RANDOM: i32 = 1;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub const MADV_SEQUENTIAL: i32 = 2;
+
+    #[link(name = "c")]
+    unsafe extern "C" {
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+        pub fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+}
+
+/// Read-only private memory-mapped file region backed directly by POSIX `mmap`.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct MmapBuf {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+#[cfg(unix)]
+// SAFETY: `MmapBuf` exposes immutable shared access (`&[u8]`) to a `MAP_PRIVATE | PROT_READ`
+// mapping whose lifetime is tied to `self`; read-only views can be safely shared across threads.
+unsafe impl Send for MmapBuf {}
+#[cfg(unix)]
+// SAFETY: `MmapBuf` never mutates mapped memory.
+unsafe impl Sync for MmapBuf {}
+
+#[cfg(unix)]
+impl MmapBuf {
+    /// Map the entire contents of `file` read-only (`PROT_READ | MAP_PRIVATE`).
+    ///
+    /// # Safety
+    /// The caller must guarantee the underlying file is not truncated, shrunk, or modified
+    /// externally while this `MmapBuf` (or any slice borrowed from it) remains alive; external
+    /// truncation on a mapped POSIX file raises `SIGBUS`.
+    pub unsafe fn map(file: &File, advice: MmapAdvice) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+
+        let raw_len = file.metadata()?.len();
+        if raw_len > isize::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file length exceeds isize::MAX for slice mapping",
+            ));
+        }
+        let len = raw_len as usize;
+        if len == 0 {
+            return Ok(Self {
+                ptr: std::ptr::NonNull::dangling(),
+                len: 0,
+            });
+        }
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor and `len > 0 && len <= isize::MAX`.
+        let mapped = unsafe {
+            unix_ffi::mmap(
+                std::ptr::null_mut(),
+                len,
+                unix_ffi::PROT_READ,
+                unix_ffi::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == unix_ffi::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let adv = match advice {
+            MmapAdvice::Sequential => unix_ffi::MADV_SEQUENTIAL,
+            MmapAdvice::Random => unix_ffi::MADV_RANDOM,
+        };
+        // SAFETY: `[mapped .. mapped + len)` was just returned by `mmap`. Best-effort kernel hint.
+        let _ = unsafe { unix_ffi::madvise(mapped, len, adv) };
+        let ptr = std::ptr::NonNull::new(mapped.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Open `path` read-only and map its contents via [`Self::map`].
+    ///
+    /// # Safety
+    /// Same immutability contract as [`Self::map`].
+    pub unsafe fn open(path: &Path, advice: MmapAdvice) -> io::Result<Self> {
+        let file = File::open(path)?;
+        // SAFETY: caller upheld `Self::open` preconditions for the returned `MmapBuf`.
+        unsafe { Self::map(&file, advice) }
+    }
+}
+
+#[cfg(unix)]
+impl Deref for MmapBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: if `len == 0`, `ptr` is non-null aligned `dangling()` and slice is empty;
+        // otherwise `[ptr .. ptr + len)` is a valid `MAP_PRIVATE | PROT_READ` mapping.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmapBuf {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: `[self.ptr .. self.ptr + self.len)` came from `unix_ffi::mmap`.
+            let _ = unsafe { unix_ffi::munmap(self.ptr.as_ptr().cast(), self.len) };
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BoundedFilePoolInner {
+    max_open_files: usize,
+    order: VecDeque<PathBuf>,
+    entries: HashMap<PathBuf, Arc<File>>,
+}
+
+/// Thread-safe LRU cache of read-only file descriptors bounded to `max_open_files` entries.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) struct BoundedFilePool {
+    inner: Mutex<BoundedFilePoolInner>,
+}
+
+#[allow(dead_code)]
+impl BoundedFilePool {
+    pub(crate) fn new(max_open_files: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedFilePoolInner {
+                max_open_files: max_open_files.max(1),
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn get_or_open(&self, path: &Path) -> io::Result<Arc<File>> {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| io::Error::other("bounded file pool poisoned"))?;
+            if let Some(f) = guard.entries.get(path) {
+                let f = Arc::clone(f);
+                if let Some(pos) = guard.order.iter().position(|p| p.as_path() == path)
+                    && let Some(p) = guard.order.remove(pos)
+                {
+                    guard.order.push_back(p);
+                }
+                return Ok(f);
+            }
+        }
+
+        let opened = Arc::new(File::open(path)?);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("bounded file pool poisoned"))?;
+        if let Some(existing) = guard.entries.get(path) {
+            return Ok(Arc::clone(existing));
+        }
+        while guard.entries.len() >= guard.max_open_files {
+            if let Some(evict) = guard.order.pop_front() {
+                guard.entries.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        let key = path.to_path_buf();
+        guard.order.push_back(key.clone());
+        guard.entries.insert(key, Arc::clone(&opened));
+        Ok(opened)
+    }
+}
+
+impl Default for BoundedFilePool {
+    fn default() -> Self {
+        Self::new(128)
+    }
+}
+
+/// Read sorted `(offset, len)` byte extents from `file`, coalescing nearby extents separated by
+/// at most `merge_gap` bytes into contiguous reads bounded by `max_chunk` (`>= range.len()`).
+#[allow(dead_code)]
+pub(crate) fn read_extents_coalesced<F>(
+    file: &File,
+    sorted_ranges: &[(u64, usize)],
+    merge_gap: u64,
+    max_chunk: usize,
+    scratch: &mut Vec<u8>,
+    mut on_range: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize, &[u8]) -> io::Result<()>,
+{
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (
+            file,
+            sorted_ranges,
+            merge_gap,
+            max_chunk,
+            scratch,
+            &mut on_range,
+        );
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file extent I/O unsupported on wasm",
+        ))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if sorted_ranges.is_empty() {
+            return Ok(());
+        }
+        let max_chunk = max_chunk.max(64 * 1024);
+        let mut i = 0usize;
+        while i < sorted_ranges.len() {
+            let base_off = sorted_ranges[i].0;
+            let mut batch_end = base_off.saturating_add(sorted_ranges[i].1 as u64);
+            let mut j = i + 1;
+            while j < sorted_ranges.len() {
+                let (next_off, next_len) = sorted_ranges[j];
+                let next_end = next_off.saturating_add(next_len as u64);
+                let gap = next_off.saturating_sub(batch_end);
+                let merged_len = next_end.saturating_sub(base_off);
+                if gap <= merge_gap && merged_len <= max_chunk as u64 {
+                    batch_end = batch_end.max(next_end);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let total_len = usize::try_from(batch_end - base_off)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "extent overflow"))?;
+            scratch.resize(total_len, 0);
+            read_exact_at(file, base_off, &mut scratch[..total_len])?;
+
+            for (idx, &(off, len)) in sorted_ranges[i..j].iter().enumerate() {
+                let rel = (off - base_off) as usize;
+                on_range(i + idx, &scratch[rel..rel + len])?;
+            }
+            i = j;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), unix))]
+#[allow(dead_code)]
+pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(all(not(target_family = "wasm"), windows))]
+#[allow(dead_code)]
+pub(crate) fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer via seek_read",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(all(not(target_family = "wasm"), not(unix), not(windows)))]
+#[allow(dead_code)]
+pub(crate) fn read_exact_at(_file: &File, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positional file read unsupported on this platform",
+    ))
+}
