@@ -1,0 +1,11 @@
+[package]
+name = "tanuki_ref"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tanukijson = { path = "../../.." }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
