@@ -94,6 +94,849 @@ mod x86_jsonc {
     use super::*;
     use crate::x86_arch::*;
 
+    /// 5-plane nibble-classify lookup tables covering all JSONC outer stop & whitespace bytes:
+    /// - bit 0 (`0x01`): `\n` (`0x0A`)
+    /// - bit 1 (`0x02`): `"` (`0x22`), `,` (`0x2C`), `/` (`0x2F`)
+    /// - bit 2 (`0x04`): `]` (`0x5D`), `}` (`0x7D`)
+    /// - bit 3 (`0x08`): `\t` (`0x09`), `\r` (`0x0D`)
+    /// - bit 4 (`0x10`): `' '` (`0x20`)
+    ///
+    /// - `strip_jsonc`: `stop = 0x07`, `ws = 0x18`
+    /// - `is_jsonc_candidate`: `stop = 0x06`, `ws = 0x19`
+    #[cfg(target_arch = "x86_64")]
+    const JSONC_LO_TBL: [u8; 16] = [
+        0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x08, 0x01, 0x00, 0x02, 0x0C, 0x00, 0x02,
+    ];
+    #[cfg(target_arch = "x86_64")]
+    const JSONC_HI_TBL: [u8; 16] = [
+        0x09, 0x00, 0x12, 0x00, 0x00, 0x04, 0x00, 0x04,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// Whole-pass AVX-512BW (64 B/iter) + BMI1/BMI2/LZCNT/POPCNT JSONC stripper using a
+    /// 5-plane `vpshufb` nibble classifier, in-register 64-byte stop draining (zero reloads
+    /// for in-block strings, commas, braces, newlines, and `//` comments), and vectorized
+    /// `/* */` block-comment space fills.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn strip_jsonc_avx512(buf: &mut [u8]) -> Result<(), JsonParseError> {
+        let len = buf.len();
+        let mut i = 0usize;
+        let mut line: usize = 1;
+        let mut col: usize = 1;
+
+        if len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+            buf[0] = b' ';
+            buf[1] = b' ';
+            buf[2] = b' ';
+            i = 3;
+        }
+
+        let v_quote = _mm512_set1_epi8(b'"' as i8);
+        let v_bslash = _mm512_set1_epi8(b'\\' as i8);
+        let v_nl = _mm512_set1_epi8(b'\n' as i8);
+        let v_sp = _mm512_set1_epi8(b' ' as i8);
+        let v_cr = _mm512_set1_epi8(b'\r' as i8);
+        let v_star = _mm512_set1_epi8(b'*' as i8);
+
+        let v_0f = _mm512_set1_epi8(0x0F);
+        let v_stop_bits = _mm512_set1_epi8(0x07);
+        let v_ws_bits = _mm512_set1_epi8(0x18);
+        let v_lo_tbl =
+            _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(JSONC_LO_TBL.as_ptr() as _) });
+        let v_hi_tbl =
+            _mm512_broadcast_i32x4(unsafe { _mm_loadu_si128(JSONC_HI_TBL.as_ptr() as _) });
+
+        let mut prev_sig: Option<u8> = None;
+        let mut last_sig: Option<(usize, u8)> = None;
+
+        'outer: while i < len {
+            while i + 64 <= len {
+                let block_start = i;
+                // SAFETY: `block_start + 64 <= len`.
+                let v =
+                    unsafe { _mm512_loadu_si512(buf.as_ptr().add(block_start) as *const __m512i) };
+                let lo = _mm512_and_si512(v, v_0f);
+                let hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), v_0f);
+                let cls = _mm512_and_si512(
+                    _mm512_shuffle_epi8(v_lo_tbl, lo),
+                    _mm512_shuffle_epi8(v_hi_tbl, hi),
+                );
+                let stop_mask = _mm512_test_epi8_mask(cls, v_stop_bits);
+                let ws_mask = _mm512_test_epi8_mask(cls, v_ws_bits);
+                if stop_mask == 0 {
+                    advance_clean_mask64(buf, block_start, 64, ws_mask, &mut prev_sig, &mut last_sig);
+                    i = block_start + 64;
+                    col += 64;
+                    continue;
+                }
+                // Drain all stop bytes inside this 64-byte block directly from `v` without reloading!
+                let mut rem_stop = stop_mask;
+                let mut cur = 0usize;
+                let mut str_stops_cached: Option<u64> = None;
+                let mut crlf_cached: Option<u64> = None;
+                while rem_stop != 0 {
+                    let stop_rel = rem_stop.trailing_zeros() as usize;
+                    if stop_rel > cur {
+                        advance_clean_mask64(
+                            buf,
+                            block_start + cur,
+                            stop_rel - cur,
+                            ws_mask >> cur,
+                            &mut prev_sig,
+                            &mut last_sig,
+                        );
+                        col += stop_rel - cur;
+                    }
+                    let pos = block_start + stop_rel;
+                    let b = buf[pos];
+                    match b {
+                        b'\n' => {
+                            line += 1;
+                            col = 1;
+                            cur = stop_rel + 1;
+                            rem_stop &= rem_stop.wrapping_sub(1);
+                        }
+                        b'}' | b']' => {
+                            if let Some((comma_idx, b',')) = last_sig
+                                && !matches!(prev_sig, None | Some(b'{' | b'[' | b',' | b':'))
+                            {
+                                buf[comma_idx] = b' ';
+                            }
+                            prev_sig = last_sig.map(|(_, ch)| ch);
+                            last_sig = Some((pos, b));
+                            col += 1;
+                            cur = stop_rel + 1;
+                            rem_stop &= rem_stop.wrapping_sub(1);
+                        }
+                        b',' => {
+                            prev_sig = last_sig.map(|(_, ch)| ch);
+                            last_sig = Some((pos, b','));
+                            col += 1;
+                            cur = stop_rel + 1;
+                            rem_stop &= rem_stop.wrapping_sub(1);
+                        }
+                        b'"' => {
+                            let str_stops = *str_stops_cached.get_or_insert_with(|| {
+                                _mm512_cmpeq_epi8_mask(v, v_quote)
+                                    | _mm512_cmpeq_epi8_mask(v, v_bslash)
+                                    | _mm512_cmpeq_epi8_mask(v, v_nl)
+                            });
+                            let mut s_rel = stop_rel + 1;
+                            col += 1;
+                            let mut closed_in_block = false;
+                            let mut escape_pending = false;
+                            while s_rel < 64 {
+                                let s_mask = str_stops & !((1u64 << s_rel) - 1);
+                                if s_mask == 0 {
+                                    col += 64 - s_rel;
+                                    break;
+                                }
+                                let hit_rel = s_mask.trailing_zeros() as usize;
+                                col += hit_rel - s_rel;
+                                let sb = buf[block_start + hit_rel];
+                                if sb == b'"' {
+                                    col += 1;
+                                    cur = hit_rel + 1;
+                                    closed_in_block = true;
+                                    break;
+                                } else if sb == b'\\' {
+                                    col += 1;
+                                    if hit_rel + 1 < 64 {
+                                        if buf[block_start + hit_rel + 1] == b'\n' {
+                                            line += 1;
+                                            col = 1;
+                                        } else {
+                                            col += 1;
+                                        }
+                                        s_rel = hit_rel + 2;
+                                    } else {
+                                        escape_pending = true;
+                                        break;
+                                    }
+                                } else {
+                                    // `sb == b'\n'`
+                                    line += 1;
+                                    col = 1;
+                                    s_rel = hit_rel + 1;
+                                }
+                            }
+                            if closed_in_block {
+                                prev_sig = last_sig.map(|(_, ch)| ch);
+                                last_sig = Some((pos, b'"'));
+                                if cur < 64 {
+                                    rem_stop &= !((1u64 << cur) - 1);
+                                } else {
+                                    rem_stop = 0;
+                                }
+                            } else {
+                                // String crosses end of this 64-byte block; finish across subsequent blocks.
+                                i = block_start + 64;
+                                if escape_pending && i < len {
+                                    if buf[i] == b'\n' {
+                                        line += 1;
+                                        col = 1;
+                                    } else {
+                                        col += 1;
+                                    }
+                                    i += 1;
+                                }
+                                while i < len {
+                                    let mut found = None;
+                                    let mut at = i;
+                                    while at + 64 <= len {
+                                        let sv = unsafe {
+                                            _mm512_loadu_si512(
+                                                buf.as_ptr().add(at) as *const __m512i
+                                            )
+                                        };
+                                        let m = _mm512_cmpeq_epi8_mask(sv, v_quote)
+                                            | _mm512_cmpeq_epi8_mask(sv, v_bslash)
+                                            | _mm512_cmpeq_epi8_mask(sv, v_nl);
+                                        if m != 0 {
+                                            found = Some(at + m.trailing_zeros() as usize);
+                                            break;
+                                        }
+                                        at += 64;
+                                    }
+                                    let stop_pos = match found {
+                                        Some(p) => Some(p),
+                                        None => find_str_stop_swar(&buf[at..]).map(|p| at + p),
+                                    };
+                                    if let Some(sp) = stop_pos {
+                                        col += sp - i;
+                                        i = sp;
+                                        let sb = buf[i];
+                                        if sb == b'\\' {
+                                            i += 1;
+                                            col += 1;
+                                            if i < len {
+                                                if buf[i] == b'\n' {
+                                                    line += 1;
+                                                    col = 1;
+                                                } else {
+                                                    col += 1;
+                                                }
+                                                i += 1;
+                                            }
+                                        } else if sb == b'"' {
+                                            i += 1;
+                                            col += 1;
+                                            break;
+                                        } else {
+                                            i += 1;
+                                            line += 1;
+                                            col = 1;
+                                        }
+                                    } else {
+                                        col += len - i;
+                                        i = len;
+                                        break;
+                                    }
+                                }
+                                prev_sig = last_sig.map(|(_, ch)| ch);
+                                last_sig = Some((pos, b'"'));
+                                continue 'outer;
+                            }
+                        }
+                        b'/' if pos + 1 < len && buf[pos + 1] == b'/' => {
+                            let crlf = *crlf_cached.get_or_insert_with(|| {
+                                _mm512_cmpeq_epi8_mask(v, v_nl) | _mm512_cmpeq_epi8_mask(v, v_cr)
+                            });
+                            let after_sl = stop_rel + 2;
+                            let in_blk = if after_sl < 64 {
+                                crlf & !((1u64 << after_sl) - 1)
+                            } else {
+                                0
+                            };
+                            if in_blk != 0 {
+                                let nl_rel = in_blk.trailing_zeros() as usize;
+                                buf[pos..block_start + nl_rel].fill(b' ');
+                                col += nl_rel - stop_rel;
+                                cur = nl_rel;
+                                rem_stop &= !((1u64 << cur) - 1);
+                            } else {
+                                i = pos;
+                                break;
+                            }
+                        }
+                        b'/' if pos + 1 < len && buf[pos + 1] == b'*' => {
+                            i = pos;
+                            break;
+                        }
+                        _ => {
+                            prev_sig = last_sig.map(|(_, ch)| ch);
+                            last_sig = Some((pos, b));
+                            col += 1;
+                            cur = stop_rel + 1;
+                            rem_stop &= rem_stop.wrapping_sub(1);
+                        }
+                    }
+                }
+                if rem_stop != 0 {
+                    // Exited early for a comment crossing/starting at `i`; handle below.
+                    break;
+                }
+                if cur < 64 {
+                    advance_clean_mask64(
+                        buf,
+                        block_start + cur,
+                        64 - cur,
+                        ws_mask >> cur,
+                        &mut prev_sig,
+                        &mut last_sig,
+                    );
+                    col += 64 - cur;
+                }
+                i = block_start + 64;
+            }
+            if i >= len {
+                break;
+            }
+
+            let b = buf[i];
+            match b {
+                b' ' | b'\t' | b'\r' => {
+                    i += 1;
+                    col += 1;
+                }
+                b'\n' => {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                }
+                b'"' => {
+                    let start = i;
+                    i += 1;
+                    col += 1;
+                    while i < len {
+                        let mut found = None;
+                        let mut at = i;
+                        while at + 64 <= len {
+                            // SAFETY: `at + 64 <= len`.
+                            let v = unsafe {
+                                _mm512_loadu_si512(buf.as_ptr().add(at) as *const __m512i)
+                            };
+                            let m = _mm512_cmpeq_epi8_mask(v, v_quote)
+                                | _mm512_cmpeq_epi8_mask(v, v_bslash)
+                                | _mm512_cmpeq_epi8_mask(v, v_nl);
+                            if m != 0 {
+                                found = Some(at + m.trailing_zeros() as usize);
+                                break;
+                            }
+                            at += 64;
+                        }
+                        let stop_pos = match found {
+                            Some(p) => Some(p),
+                            None => find_str_stop_swar(&buf[at..]).map(|p| at + p),
+                        };
+                        if let Some(pos) = stop_pos {
+                            col += pos - i;
+                            i = pos;
+                            let sb = buf[i];
+                            if sb == b'\\' {
+                                i += 1;
+                                col += 1;
+                                if i < len {
+                                    if buf[i] == b'\n' {
+                                        line += 1;
+                                        col = 1;
+                                    } else {
+                                        col += 1;
+                                    }
+                                    i += 1;
+                                }
+                            } else if sb == b'"' {
+                                i += 1;
+                                col += 1;
+                                break;
+                            } else {
+                                i += 1;
+                                line += 1;
+                                col = 1;
+                            }
+                        } else {
+                            col += len - i;
+                            i = len;
+                            break;
+                        }
+                    }
+                    prev_sig = last_sig.map(|(_, ch)| ch);
+                    last_sig = Some((start, b'"'));
+                }
+                b'/' if i + 1 < len && buf[i + 1] == b'/' => {
+                    let mut at = i + 2;
+                    let mut end_pos = None;
+                    while at + 64 <= len {
+                        // SAFETY: `at + 64 <= len`.
+                        let v = unsafe {
+                            _mm512_loadu_si512(buf.as_ptr().add(at) as *const __m512i)
+                        };
+                        let m = _mm512_cmpeq_epi8_mask(v, v_nl)
+                            | _mm512_cmpeq_epi8_mask(v, v_cr);
+                        if m != 0 {
+                            end_pos = Some(at + m.trailing_zeros() as usize);
+                            break;
+                        }
+                        at += 64;
+                    }
+                    let stop = match end_pos {
+                        Some(p) => p,
+                        None => find_crlf_swar(&buf[at..]).map_or(len, |p| at + p),
+                    };
+                    let span = stop - i;
+                    buf[i..stop].fill(b' ');
+                    i = stop;
+                    col += span;
+                }
+                b'/' if i + 1 < len && buf[i + 1] == b'*' => {
+                    let open_line = line;
+                    let open_col = col;
+                    buf[i] = b' ';
+                    buf[i + 1] = b' ';
+                    i += 2;
+                    col += 2;
+                    let mut closed = false;
+                    while i < len {
+                        while i + 64 <= len {
+                            // SAFETY: `i + 64 <= len`.
+                            let v = unsafe {
+                                _mm512_loadu_si512(buf.as_ptr().add(i) as *const __m512i)
+                            };
+                            let m = _mm512_cmpeq_epi8_mask(v, v_star)
+                                | _mm512_cmpeq_epi8_mask(v, v_nl)
+                                | _mm512_cmpeq_epi8_mask(v, v_cr);
+                            if m == 0 {
+                                unsafe {
+                                    _mm512_storeu_si512(
+                                        buf.as_mut_ptr().add(i) as *mut __m512i,
+                                        v_sp,
+                                    );
+                                }
+                                i += 64;
+                                col += 64;
+                                continue;
+                            }
+                            let first = m.trailing_zeros() as usize;
+                            if first > 0 {
+                                buf[i..i + first].fill(b' ');
+                                i += first;
+                                col += first;
+                            }
+                            break;
+                        }
+                        if i >= len {
+                            break;
+                        }
+                        if buf[i] == b'*' && i + 1 < len && buf[i + 1] == b'/' {
+                            buf[i] = b' ';
+                            buf[i + 1] = b' ';
+                            i += 2;
+                            col += 2;
+                            closed = true;
+                            break;
+                        }
+                        if buf[i] == b'\n' {
+                            line += 1;
+                            col = 1;
+                        } else {
+                            if buf[i] != b'\r' {
+                                buf[i] = b' ';
+                            }
+                            col += 1;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err(JsonParseError {
+                            message: String::from("unterminated block comment"),
+                            line: open_line,
+                            col: open_col,
+                        });
+                    }
+                }
+                b'}' | b']' => {
+                    if let Some((comma_idx, b',')) = last_sig
+                        && !matches!(prev_sig, None | Some(b'{' | b'[' | b',' | b':'))
+                    {
+                        buf[comma_idx] = b' ';
+                    }
+                    prev_sig = last_sig.map(|(_, ch)| ch);
+                    last_sig = Some((i, b));
+                    i += 1;
+                    col += 1;
+                }
+                _ => {
+                    prev_sig = last_sig.map(|(_, ch)| ch);
+                    last_sig = Some((i, b));
+                    i += 1;
+                    col += 1;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn prefix_xor_u64(mut x: u64) -> u64 {
+        x ^= x << 1;
+        x ^= x << 2;
+        x ^= x << 4;
+        x ^= x << 8;
+        x ^= x << 16;
+        x ^= x << 32;
+        x
+    }
+
+    /// Whole-pass AVX-512BW (64 B/iter) `is_jsonc_candidate` scanner using branchless
+    /// `prefix_xor` string tracking (1 load per 64 B, zero per-string reloads).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn is_jsonc_candidate_avx512(bytes: &[u8]) -> bool {
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut prev_esc = false;
+        let mut last_was_comma = false;
+
+        let v_quote = _mm512_set1_epi8(b'"' as i8);
+        let v_bslash = _mm512_set1_epi8(b'\\' as i8);
+        let v_slash = _mm512_set1_epi8(b'/' as i8);
+        let v_rbrace = _mm512_set1_epi8(b'}' as i8);
+        let v_rbrack = _mm512_set1_epi8(b']' as i8);
+        let v_comma = _mm512_set1_epi8(b',' as i8);
+        let v_sp = _mm512_set1_epi8(b' ' as i8);
+        let v_tab = _mm512_set1_epi8(b'\t' as i8);
+        let v_cr = _mm512_set1_epi8(b'\r' as i8);
+        let v_nl = _mm512_set1_epi8(b'\n' as i8);
+
+        while i + 64 <= len {
+            let v = unsafe { _mm512_loadu_si512(bytes.as_ptr().add(i) as *const __m512i) };
+            let quote_mask = _mm512_cmpeq_epi8_mask(v, v_quote);
+            let bslash_mask = _mm512_cmpeq_epi8_mask(v, v_bslash);
+            let (real_quotes, next_esc) = if bslash_mask == 0 && !prev_esc {
+                (quote_mask, false)
+            } else {
+                let eff_bs = bslash_mask & !u64::from(prev_esc);
+                let starts = eff_bs & !(eff_bs << 1);
+                let (even_c, _) = eff_bs.overflowing_add(starts & 0x5555_5555_5555_5555);
+                let (odd_c, n_esc) = eff_bs.overflowing_add(starts & 0xAAAA_AAAA_AAAA_AAAA);
+                let escaped_non_bs = u64::from(prev_esc)
+                    | ((even_c & !eff_bs) & 0xAAAA_AAAA_AAAA_AAAA)
+                    | ((odd_c & !eff_bs) & 0x5555_5555_5555_5555);
+                (quote_mask & !escaped_non_bs, n_esc)
+            };
+            let mut in_str = prefix_xor_u64(real_quotes);
+            if in_string {
+                in_str = !in_str;
+            }
+            let next_in_string = (in_str >> 63) != 0;
+            let inside_body = in_str & !real_quotes;
+            let strictly_outside = !(in_str | real_quotes);
+            let nl_mask = _mm512_cmpeq_epi8_mask(v, v_nl);
+            // Fall back to scalar on malformed inputs (raw `\n` inside string or `\` outside string).
+            if (inside_body & nl_mask) != 0 || (bslash_mask & strictly_outside) != 0 {
+                return is_jsonc_candidate_scalar(bytes);
+            }
+
+            let slash_out = _mm512_cmpeq_epi8_mask(v, v_slash) & strictly_outside;
+            if slash_out != 0 {
+                let mut sm = slash_out;
+                while sm != 0 {
+                    let pos = i + sm.trailing_zeros() as usize;
+                    if pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                        return true;
+                    }
+                    sm &= sm.wrapping_sub(1);
+                }
+            }
+
+            let close_out = (_mm512_cmpeq_epi8_mask(v, v_rbrace)
+                | _mm512_cmpeq_epi8_mask(v, v_rbrack))
+                & strictly_outside;
+            let comma_out = _mm512_cmpeq_epi8_mask(v, v_comma) & strictly_outside;
+            let mut ws_cached: Option<u64> = None;
+            if close_out != 0 {
+                let ws_mask = *ws_cached.get_or_insert_with(|| {
+                    _mm512_cmpeq_epi8_mask(v, v_sp)
+                        | _mm512_cmpeq_epi8_mask(v, v_tab)
+                        | _mm512_cmpeq_epi8_mask(v, v_cr)
+                        | nl_mask
+                });
+                let mut cm = close_out;
+                while cm != 0 {
+                    let lane = cm.trailing_zeros() as usize;
+                    let before = (!ws_mask) & ((1u64 << lane) - 1);
+                    if before != 0 {
+                        let prev_rel = 63 - (before.leading_zeros() as usize);
+                        if bytes[i + prev_rel] == b',' {
+                            return true;
+                        }
+                    } else if last_was_comma {
+                        return true;
+                    }
+                    cm &= cm.wrapping_sub(1);
+                }
+            }
+            if !next_in_string {
+                if comma_out != 0 || last_was_comma {
+                    let ws_mask = *ws_cached.get_or_insert_with(|| {
+                        _mm512_cmpeq_epi8_mask(v, v_sp)
+                            | _mm512_cmpeq_epi8_mask(v, v_tab)
+                            | _mm512_cmpeq_epi8_mask(v, v_cr)
+                            | nl_mask
+                    });
+                    let non_ws = !ws_mask;
+                    if non_ws != 0 {
+                        let last_rel = 63 - (non_ws.leading_zeros() as usize);
+                        last_was_comma = bytes[i + last_rel] == b',';
+                    }
+                }
+            } else {
+                last_was_comma = false;
+            }
+            in_string = next_in_string;
+            prev_esc = if next_in_string { next_esc } else { false };
+            i += 64;
+        }
+        // Finish < 64 B tail with exact carried state.
+        let mut last_sig = if last_was_comma { b',' } else { 0u8 };
+        if in_string {
+            if prev_esc {
+                i = i.saturating_add(1);
+            }
+            while i < len {
+                let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                    return false;
+                };
+                i += rel;
+                match bytes[i] {
+                    b'\\' => i = i.saturating_add(2),
+                    _ => {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            last_sig = b'"';
+        }
+        while i < len {
+            match bytes[i] {
+                b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+                b'"' => {
+                    i += 1;
+                    while i < len {
+                        let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                            return false;
+                        };
+                        i += rel;
+                        match bytes[i] {
+                            b'\\' => i = i.saturating_add(2),
+                            _ => {
+                                i += 1;
+                                break;
+                            }
+                        }
+                    }
+                    last_sig = b'"';
+                }
+                b'/' if i + 1 < len && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                    return true;
+                }
+                b'}' | b']' if last_sig == b',' => return true,
+                b => {
+                    last_sig = b;
+                    i += 1;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn prefix_xor_u32(mut x: u32) -> u32 {
+        x ^= x << 1;
+        x ^= x << 2;
+        x ^= x << 4;
+        x ^= x << 8;
+        x ^= x << 16;
+        x
+    }
+
+    /// Whole-pass AVX2 (32 B/iter) `is_jsonc_candidate` scanner using branchless `prefix_xor`
+    /// string tracking (1 load per 32 B, zero per-string reloads).
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn is_jsonc_candidate_avx2(bytes: &[u8]) -> bool {
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut prev_esc = false;
+        let mut last_was_comma = false;
+
+        let v_slash = _mm256_set1_epi8(b'/' as i8);
+        let v_quote = _mm256_set1_epi8(b'"' as i8);
+        let v_bslash = _mm256_set1_epi8(b'\\' as i8);
+        let v_rbrace = _mm256_set1_epi8(b'}' as i8);
+        let v_rbrack = _mm256_set1_epi8(b']' as i8);
+        let v_comma = _mm256_set1_epi8(b',' as i8);
+        let v_sp = _mm256_set1_epi8(b' ' as i8);
+        let v_tab = _mm256_set1_epi8(b'\t' as i8);
+        let v_cr = _mm256_set1_epi8(b'\r' as i8);
+        let v_nl = _mm256_set1_epi8(b'\n' as i8);
+
+        while i + 32 <= len {
+            let v = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i) };
+            let quote_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_quote)) as u32;
+            let bslash_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_bslash)) as u32;
+            let (real_quotes, next_esc) = if bslash_mask == 0 && !prev_esc {
+                (quote_mask, false)
+            } else {
+                let eff_bs = bslash_mask & !u32::from(prev_esc);
+                let starts = eff_bs & !(eff_bs << 1);
+                let (even_c, _) = eff_bs.overflowing_add(starts & 0x5555_5555);
+                let (odd_c, n_esc) = eff_bs.overflowing_add(starts & 0xAAAA_AAAA);
+                let escaped_non_bs = u32::from(prev_esc)
+                    | ((even_c & !eff_bs) & 0xAAAA_AAAA)
+                    | ((odd_c & !eff_bs) & 0x5555_5555);
+                (quote_mask & !escaped_non_bs, n_esc)
+            };
+            let mut in_str = prefix_xor_u32(real_quotes);
+            if in_string {
+                in_str = !in_str;
+            }
+            let next_in_string = (in_str >> 31) != 0;
+            let inside_body = in_str & !real_quotes;
+            let strictly_outside = !(in_str | real_quotes);
+            let nl_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl)) as u32;
+            if (inside_body & nl_mask) != 0 || (bslash_mask & strictly_outside) != 0 {
+                return is_jsonc_candidate_scalar(bytes);
+            }
+
+            let slash_out =
+                (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_slash)) as u32) & strictly_outside;
+            if slash_out != 0 {
+                let mut sm = slash_out;
+                while sm != 0 {
+                    let pos = i + sm.trailing_zeros() as usize;
+                    if pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                        return true;
+                    }
+                    sm &= sm.wrapping_sub(1);
+                }
+            }
+
+            let close_out = (_mm256_movemask_epi8(_mm256_or_si256(
+                _mm256_cmpeq_epi8(v, v_rbrace),
+                _mm256_cmpeq_epi8(v, v_rbrack),
+            )) as u32)
+                & strictly_outside;
+            let comma_out =
+                (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_comma)) as u32) & strictly_outside;
+            let mut ws_cached: Option<u32> = None;
+            if close_out != 0 {
+                let ws_mask = *ws_cached.get_or_insert_with(|| {
+                    (_mm256_movemask_epi8(_mm256_or_si256(
+                        _mm256_or_si256(_mm256_cmpeq_epi8(v, v_sp), _mm256_cmpeq_epi8(v, v_tab)),
+                        _mm256_cmpeq_epi8(v, v_cr),
+                    )) as u32)
+                        | nl_mask
+                });
+                let mut cm = close_out;
+                while cm != 0 {
+                    let lane = cm.trailing_zeros() as usize;
+                    let before = (!ws_mask) & ((1u32 << lane) - 1);
+                    if before != 0 {
+                        let prev_rel = 31 - (before.leading_zeros() as usize);
+                        if bytes[i + prev_rel] == b',' {
+                            return true;
+                        }
+                    } else if last_was_comma {
+                        return true;
+                    }
+                    cm &= cm.wrapping_sub(1);
+                }
+            }
+            if !next_in_string {
+                if comma_out != 0 || last_was_comma {
+                    let ws_mask = *ws_cached.get_or_insert_with(|| {
+                        (_mm256_movemask_epi8(_mm256_or_si256(
+                            _mm256_or_si256(
+                                _mm256_cmpeq_epi8(v, v_sp),
+                                _mm256_cmpeq_epi8(v, v_tab),
+                            ),
+                            _mm256_cmpeq_epi8(v, v_cr),
+                        )) as u32)
+                            | nl_mask
+                    });
+                    let non_ws = !ws_mask;
+                    if non_ws != 0 {
+                        let last_rel = 31 - (non_ws.leading_zeros() as usize);
+                        last_was_comma = bytes[i + last_rel] == b',';
+                    }
+                }
+            } else {
+                last_was_comma = false;
+            }
+            in_string = next_in_string;
+            prev_esc = if next_in_string { next_esc } else { false };
+            i += 32;
+        }
+        let mut last_sig = if last_was_comma { b',' } else { 0u8 };
+        if in_string {
+            if prev_esc {
+                i = i.saturating_add(1);
+            }
+            while i < len {
+                let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                    return false;
+                };
+                i += rel;
+                match bytes[i] {
+                    b'\\' => i = i.saturating_add(2),
+                    _ => {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            last_sig = b'"';
+        }
+        while i < len {
+            match bytes[i] {
+                b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+                b'"' => {
+                    i += 1;
+                    while i < len {
+                        let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                            return false;
+                        };
+                        i += rel;
+                        match bytes[i] {
+                            b'\\' => i = i.saturating_add(2),
+                            _ => {
+                                i += 1;
+                                break;
+                            }
+                        }
+                    }
+                    last_sig = b'"';
+                }
+                b'/' if i + 1 < len && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                    return true;
+                }
+                b'}' | b']' if last_sig == b',' => return true,
+                b => {
+                    last_sig = b;
+                    i += 1;
+                }
+            }
+        }
+        false
+    }
+
     /// Whole-pass AVX2 + BMI1/BMI2/LZCNT/POPCNT JSONC stripper with hoisted vector constants
     /// and inlined 32-byte outer/string/comment scans (zero per-chunk `vzeroupper` transitions).
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
@@ -331,6 +1174,37 @@ mod x86_jsonc {
 /// given `ws_mask` (bit `k == 1` iff `buf[base + k]` is `' ' | '\t' | '\r'`).
 #[allow(dead_code)]
 #[inline(always)]
+fn advance_clean_mask64(
+    buf: &[u8],
+    base: usize,
+    count: usize,
+    ws_mask: u64,
+    prev_sig: &mut Option<u8>,
+    last_sig: &mut Option<(usize, u8)>,
+) {
+    let valid_mask = if count == 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    };
+    let non_ws = (!ws_mask) & valid_mask;
+    if non_ws != 0 {
+        let last_rel = 63 - (non_ws.leading_zeros() as usize);
+        let rem = non_ws & !(1u64 << last_rel);
+        *prev_sig = if rem != 0 {
+            let prev_rel = 63 - (rem.leading_zeros() as usize);
+            Some(buf[base + prev_rel])
+        } else {
+            last_sig.map(|(_, ch)| ch)
+        };
+        *last_sig = Some((base + last_rel, buf[base + last_rel]));
+    }
+}
+
+/// Update `(prev_sig, last_sig)` across `count` non-stop bytes `buf[base..base + count]`
+/// given `ws_mask` (bit `k == 1` iff `buf[base + k]` is `' ' | '\t' | '\r'`).
+#[allow(dead_code)]
+#[inline(always)]
 fn advance_clean_mask32(
     buf: &[u8],
     base: usize,
@@ -370,6 +1244,11 @@ fn advance_clean_mask32(
 /// Returns `Err(JsonParseError)` if a `/*` block comment is not closed before
 /// EOF, pointing to the 1-based line and column where the comment opened.
 pub fn strip_jsonc_in_place(buf: &mut [u8]) -> Result<(), JsonParseError> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if buf.len() >= 64 && crate::detect::avx512bw() && crate::detect::bmi2_popcnt() {
+        // SAFETY: runtime CPUID verified AVX-512F + AVX-512BW + BMI1 + BMI2 + LZCNT + POPCNT.
+        return unsafe { x86_jsonc::strip_jsonc_avx512(buf) };
+    }
     #[cfg(all(
         any(target_arch = "x86_64", target_arch = "x86"),
         target_feature = "sse2"
@@ -571,26 +1450,44 @@ pub enum AutoFormat {
 /// comment after leading ASCII whitespace.
 #[inline(always)]
 pub fn has_leading_jsonc(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
     if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
         return true;
     }
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'/' => return true,
-            _ => return false,
-        }
+    let first = bytes[0];
+    if !matches!(first, b' ' | b'\t' | b'\n' | b'\r') {
+        return first == b'/';
     }
-    false
+    let i = crate::byte_scan::skip_ws(bytes, 0);
+    i < bytes.len() && bytes[i] == b'/'
 }
 
 /// Scan `bytes` outside JSON string literals for JSONC features (BOM, `//`, `/*`, or
-/// trailing commas `,}` / `,]`). Used on cold error paths before falling back to JSONC.
+/// trailing commas `,}` / `,]`). Dispatches AVX-512BW (64 B/iter), AVX2 (32 B/iter), or
+/// scalar/SWAR at runtime. Used on cold error paths before falling back to JSONC.
 pub fn is_jsonc_candidate(bytes: &[u8]) -> bool {
     if has_leading_jsonc(bytes) {
         return true;
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if bytes.len() >= 64 && crate::detect::avx512bw() && crate::detect::bmi2_popcnt() {
+        // SAFETY: runtime CPUID verified AVX-512F + AVX-512BW + BMI1 + BMI2 + LZCNT + POPCNT.
+        return unsafe { x86_jsonc::is_jsonc_candidate_avx512(bytes) };
+    }
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if bytes.len() >= 32 && crate::detect::avx2() && crate::detect::bmi2_popcnt() {
+        // SAFETY: runtime CPUID verified AVX2 + BMI1 + BMI2 + LZCNT + POPCNT.
+        return unsafe { x86_jsonc::is_jsonc_candidate_avx2(bytes) };
+    }
+    is_jsonc_candidate_scalar(bytes)
+}
+
+fn is_jsonc_candidate_scalar(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     let mut last_sig = 0u8;
     while i < bytes.len() {
@@ -605,7 +1502,7 @@ pub fn is_jsonc_candidate(bytes: &[u8]) -> bool {
                     };
                     i += rel;
                     match bytes[i] {
-                        b'\\' => i += 2,
+                        b'\\' => i = i.saturating_add(2),
                         _ => {
                             i += 1;
                             break;
@@ -1713,6 +2610,80 @@ mod tests {
             assert_eq!(a.root().get(&a, "a").and_then(|v| v.as_i64()), Some(1));
             let b = parse_auto_bytes(b"\xEF\xBB\xBF[10, 20,]").unwrap();
             assert_eq!(b.root().get_index(&b, 1).and_then(|v| v.as_i64()), Some(20));
+        }
+    }
+
+    #[test]
+    fn avx512_strip_and_is_jsonc_candidate_match_scalar_oracle() {
+        let base_doc = alloc::format!(
+            "\u{feff}// lead comment with 70 chars: {}\n{{\n  \"url\": \"https://example.com/*not_comment*/\\\"quoted\\\"\",\n  /* multi-block comment spanning >140 bytes:\n     {}\n     second line with *star* inside\n  */\n  \"arr\": [1, 2, 3, /* inline */ ],\n  \"bad_commas\": [1,,],\n  \"tail\": \"{}\",\n}}\n",
+            "x".repeat(70),
+            "y".repeat(140),
+            "z".repeat(80),
+        );
+        for pad in 0..70usize {
+            let doc = alloc::format!("{}{}", " ".repeat(pad), &base_doc[3..]);
+            let mut scalar = doc.as_bytes().to_vec();
+            strip_jsonc_scalar(&mut scalar).unwrap();
+
+            let mut dispatched = doc.as_bytes().to_vec();
+            strip_jsonc_in_place(&mut dispatched).unwrap();
+            assert_eq!(dispatched, scalar, "dispatch mismatch at pad={pad}");
+
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if crate::detect::avx512bw() && crate::detect::bmi2_popcnt() {
+                let mut avx512 = doc.as_bytes().to_vec();
+                unsafe { x86_jsonc::strip_jsonc_avx512(&mut avx512) }.unwrap();
+                assert_eq!(avx512, scalar, "avx512 mismatch at pad={pad}");
+            }
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            if crate::detect::avx2() && crate::detect::bmi2_popcnt() {
+                let mut avx2 = doc.as_bytes().to_vec();
+                unsafe { x86_jsonc::strip_jsonc_avx2(&mut avx2) }.unwrap();
+                assert_eq!(avx2, scalar, "avx2 mismatch at pad={pad}");
+            }
+        }
+
+        // Unterminated block comment exact line/col parity
+        let unterm = alloc::format!("{{\n  \"a\": 1,\n  /* {} \n  still open", "q".repeat(130));
+        let err_scalar = strip_jsonc_scalar(&mut unterm.as_bytes().to_vec()).unwrap_err();
+        let err_disp = strip_jsonc_in_place(&mut unterm.as_bytes().to_vec()).unwrap_err();
+        assert_eq!(err_disp, err_scalar);
+
+        // `is_jsonc_candidate` parity across alignments (plain JSON, trailing comma, comments, malformed string)
+        let cases = [
+            alloc::format!(
+                "{{\"url\":\"https://a/b/*c*/\",\"pad\":\"{}\",\"n\":123}}",
+                "p".repeat(140)
+            ),
+            alloc::format!("{{\"pad\":\"{}\",\"arr\":[1,2,]}}", "p".repeat(140)),
+            alloc::format!("{{\"pad\":\"{}\", /* mid */ \"k\":1}}", "p".repeat(140)),
+            alloc::format!(
+                "{{\"unclosed\":\"{}\n// comment after newline}}",
+                "p".repeat(140)
+            ),
+        ];
+        for c in &cases {
+            for pad in [0usize, 1, 15, 31, 32, 33, 63, 64, 65] {
+                let s = alloc::format!("{}{c}", " ".repeat(pad));
+                let b = s.as_bytes();
+                let exp = is_jsonc_candidate_scalar(b);
+                assert_eq!(is_jsonc_candidate(b), exp, "candidate dispatch pad={pad}");
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if crate::detect::avx512bw() && crate::detect::bmi2_popcnt() {
+                    assert_eq!(unsafe { x86_jsonc::is_jsonc_candidate_avx512(b) }, exp);
+                }
+                #[cfg(all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2"
+                ))]
+                if crate::detect::avx2() && crate::detect::bmi2_popcnt() {
+                    assert_eq!(unsafe { x86_jsonc::is_jsonc_candidate_avx2(b) }, exp);
+                }
+            }
         }
     }
 }

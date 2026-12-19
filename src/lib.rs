@@ -218,7 +218,10 @@ pub use tape::{
 };
 #[cfg(feature = "tesla")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tesla")))]
-pub use tesla::{ByteClass, JsonMask, JsonSig512, MaskBranch, NibblePrefilter};
+pub use tesla::{
+    ByteClass, DEFAULT_PAR_CHUNK_BYTES, JsonMask, JsonSig512, LineMatch, MaskBranch,
+    NibblePrefilter, is_doc_prefilter_literal,
+};
 pub use token_ondemand::{
     ArrayCursor, ObjectCursor, StringSpan, TokenOndemand, TokenValue, for_each_ndjson_token_batch,
     for_each_ndjson_token_batch_bytes,

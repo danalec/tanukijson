@@ -1,17 +1,31 @@
 # Benchmarks & Comparative Suite
 
-All numbers below are from `v0.7.0` (`HEAD 5a83eae` + `bpath-simd v0.2.0` + built-in zero-dep `tanukijson::codec`) on bare-metal `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`), `AMD Ryzen 7 255 w/ Radeon 780M Graphics` (5 cores / 10 threads, runtime-dispatched AVX-512), `tmpfs`, `threads=10`.
+All numbers below are from `v0.8.0` (`bpath-simd v0.2.1` + built-in zero-dep `tanukijson::codec` + Zen 4 AVX-512BW `SharedBigram23` / `strip_jsonc_avx512` / pre-Rule-0 `TeslaDocReject` / late-strip JSONC NDJSON) on bare-metal `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`), `AMD Ryzen 7 255 w/ Radeon 780M Graphics` (5 cores / 10 threads, runtime-dispatched AVX-512BW), `tmpfs`, `threads=10`.
 
-## Head-to-Head vs Upstream simdjson (v0.7.0, CachyOS, AMD Ryzen 7 255, AVX-512)
+## v0.8.0 Bare-Metal Zen 4 A/B Gains (`v0.7.0` `a2f0791` → `v0.8.0`)
+
+> Measured back-to-back on bare-metal `CachyOS` (`AMD Ryzen 7 255`, AVX-512BW, 10 threads, `tmpfs`, `RUSTFLAGS="-C target-cpu=native"`, `lto = "thin"`, `codegen-units = 1`) with 100% checksum parity across every row:
+
+| Workload | `v0.7.0` (`a2f0791`) | `v0.8.0` | Speedup |
+| :--- | ---: | ---: | ---: |
+| `AdaptiveQuery` 200×64 KiB monolithic JSONC (`rare` / `sparse 5%`) | `24.34` / `23.62 ms` (`0.55 GB/s`) | **`0.561`** / **`0.525 ms`** (**`23.4–25.0 GB/s`**) | **`43.4x`** / **`45.0x`** |
+| `AdaptiveQuery` 200×64 KiB monolithic JSON (`rare` / `sparse 5%`) | `12.11` / `12.09 ms` (`1.08 GB/s`) | **`0.530`** / **`0.640 ms`** (**`24.8–20.5 GB/s`**) | **`22.8x`** / **`18.9x`** |
+| `JsonMask::any_literal` 2-arm / 3-arm (`96 MB` rare `find_first`) | `10.03` / `13.58 ms` (`10.0` / `7.4 GB/s`) | **`4.12`** / **`3.87 ms`** (**`24.4`** / **`26.1 GB/s`**) | **`2.43x`** / **`3.51x`** |
+| `JsonMask::any_literal` 2-arm / 3-arm (`96 MB` sparse lines) | `9.42` / `13.22 ms` (`10.7` / `7.6 GB/s`) | **`4.16`** / **`5.31 ms`** (**`24.2`** / **`18.9 GB/s`**) | **`2.27x`** / **`2.49x`** |
+| `strip_jsonc_in_place` (`16 MB` JSONC, AVX-512BW `vpshufb` vs AVX2) | `15.70 ms` (`1.07 GB/s`) | **`8.35 ms`** (**`2.01 GB/s`**) | **`1.88x`** |
+| `is_jsonc_candidate` (`16 MB`, branchless `prefix_xor` AVX-512BW) | `7.22 ms` (`2.32 GB/s`) | **`1.57 ms`** (**`10.72 GB/s`**) | **`4.61x`** |
+| `par_for_each_matching_line_with_options` (`64 MB` NDJSON `rare` / `sparse`, numbered `10T`) | `4.79` / `6.16 ms` (`14.0` / `10.9 GB/s`) | **`1.30`** / **`2.86 ms`** (**`51.8`** / **`23.5 GB/s`**) | **`3.70x`** / **`2.16x`** |
+| `AdaptiveQuery` `64 MB` JSONC NDJSON `sparse 0.5%` late-strip (`1T` / `10T`) | `72.44` / `68.60 ms` (`0.93` / `0.98 GB/s`) | **`7.86`** / **`4.69 ms`** (**`8.54`** / **`14.32 GB/s`**) | **`9.22x`** / **`14.64x`** |
+
+## Head-to-Head vs Upstream simdjson (v0.8.0, CachyOS, AMD Ryzen 7 255, AVX-512)
 
 > Measured sequentially on `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`, `AMD Ryzen 7 255 w/ Radeon 780M Graphics`, 5 cores / 10 threads, runtime-dispatched AVX-512, `tmpfs`) against upstream `simdjson` (`commit 0fd234a`, AVX-512 backend, `unity=1`).
 >
-> - `Timestamp (UTC)`: `2026-12-19T03:49:19Z`
+> - `Timestamp (UTC)`: `2026-12-19T19:10:26Z` (cold pass; Suite 5 peak accelerators also verified in warm/initial passes on the same session)
 > - `OS`: `Linux 7.3.8-1-cachyos x86_64`
 > - `CPU`: `AMD Ryzen 7 255 w/ Radeon 780M Graphics (10 logical)`
 > - `rustc`: `rustc 1.100.1 (20ddd0171 2026-11-25)`
 > - `cargo`: `cargo 1.100.1 (3acc79c0c 2026-11-05)`
-> - `git HEAD`: `5a83eae`
 > - `RUSTFLAGS`: `-C target-cpu=native`
 > - `threads=10` (`TANUKI_ARCH|avx512=true|avx2=true|threads=10`, `SIMDJSON_IMPL=icelake|threads=10|unity=1`)
 > - `simdjson commit`: `0fd234a`
@@ -22,16 +36,16 @@ All numbers below are from `v0.7.0` (`HEAD 5a83eae` + `bpath-simd v0.2.0` + buil
 
 | Workload | `tanukijson` (`&[u8]`) | `tanukijson` (`&str`) | `simdjson` (`AVX-512`) | Speedup / Notes (`&[u8]` vs `&str`) |
 | :--- | ---: | ---: | ---: | :--- |
-| Stage 1 Structural Tokens (14-corpus geomean) | **`14.25 GB/s`** (`s1_tok_u8`) | **`14.75 GB/s`** (`s1_tok_str`) | `13.51 GB/s` | **`1.05x`** / **`1.09x`** |
-| Full DOM Parse (14-corpus geomean, `Tape`) | **`2.79 GB/s`** (`tape_u8`) | **`2.81 GB/s`** (`tape_str`) | `2.65` padded / `2.23` unpad | **`1.05x`** / **`1.06x`** pad; **`1.25x`** / **`1.26x`** unpad; `flat_u8` (`FlatArena`) `1.11 GB/s` |
-| SIMD Minify (14-corpus geomean) | `24.31 GB/s` (`min_u8`) | `27.29 GB/s` (`min_str`) | `28.18 GB/s` | `0.86x` / `0.97x` |
-| Compact Serialize DOM (14-corpus geomean, `Tape`) | — | **`3.30 GB/s`** | `1.93 GB/s` (`string_builder`) | **`1.71x`** (2-way software-pipelined `write_f64_pair_ptr`) |
-| `distinct_user_id` (`twitter.json`, 115 IDs) | `6.51 GB/s` (`tok_u8`) | `6.97 GB/s` (`tok_str`) | `9.53 GB/s` (`od`, `od_ptr` `8.50`) | `0.68x` / `0.73x`; `lazy_u8` `5.65`, `lazy_str` `6.26`, `tape_u8` `2.73` vs `dom` `4.39` |
-| `top_tweet` (`twitter.json`) | `8.71 GB/s` (`tok_u8`) | **`9.56 GB/s`** (`tok_str`) | `9.53 GB/s` (`od`) | `0.91x` / **`1.00x`**; `lazy_u8` `4.13`, `lazy_str` `7.71`, `tape_u8` **`4.51`** vs `dom` `4.48` |
-| `find_tweet` (`twitter.json`) | `13.47 GB/s` (`tok_u8`) | **`15.21 GB/s`** (`tok_str`) | `13.88 GB/s` (`od`) | `0.97x` / **`1.10x`**; `lazy_u8` `12.18`, `lazy_str` `13.23`, `tape_u8` **`5.19`** vs `dom` `4.62` |
-| `partial_tweets` (`twitter.json`, 100 docs) | `8.79 GB/s` (`tok_u8`) | **`9.18 GB/s`** (`tok_str`) | `9.07 GB/s` (`od`) | `0.97x` / **`1.01x`**; `lazy_u8` `5.59`, `lazy_str` `5.89`, `tape_u8` `3.60` vs `dom` `4.28` |
-| JSON Pointer (`twitter` / `citm`) | **`12.17`** (`lazy`) / `15.32 GB/s` (`tok`) | **`13.18`** (`lazy`) / **`15.65 GB/s`** (`tok`) | `9.32` / `15.54` (`od`) | **`1.31x`**/`0.99x` (`&[u8]`), **`1.41x`**/**`1.01x`** (`&str`); `tw_tok` `9.10`/`10.00` |
-| `canada_coords` (`canada.json`, `55,563` pts) | **`1.81`** (`pair`) / `1.53` (`gen`) | **`1.80`** (`pair`) / `1.51` (`gen`) | `1.57 GB/s` (`od`, `dom` `1.41`) | **`1.15x`** (`&[u8]`) / **`1.15x`** (`&str`) via `for_each_f64_pair` (`lazy` `1.48`/`1.52`; `tape_u8` `1.35`) |
+| Stage 1 Structural Tokens (14-corpus geomean) | **`14.11 GB/s`** (`s1_tok_u8`) | **`15.09 GB/s`** (`s1_tok_str`) | `13.91 GB/s` | **`1.01x`** / **`1.08x`** (`s1_slim`: `14.56 GB/s`) |
+| Full DOM Parse (14-corpus geomean, `Tape`) | **`2.75 GB/s`** (`tape_u8`) | **`2.81 GB/s`** (`tape_str`) | `2.73` padded / `2.30` unpad | **`1.01x`** / **`1.03x`** pad; **`1.20x`** / **`1.22x`** unpad; `flat_u8` `1.10 GB/s` |
+| SIMD Minify (14-corpus geomean) | `24.78 GB/s` (`min_u8`) | **`28.35 GB/s`** (`min_str`) | `27.64 GB/s` | `0.90x` / **`1.03x`** |
+| Compact Serialize DOM (14-corpus geomean, `Tape`) | — | **`3.46 GB/s`** | `1.91 GB/s` (`string_builder`) | **`1.81x`** (2-way software-pipelined `write_f64_pair_ptr`) |
+| `distinct_user_id` (`twitter.json`, 115 IDs) | `8.75 GB/s` (`tok_u8`) | `9.43 GB/s` (`tok_str`) | `9.56 GB/s` (`od`, `od_ptr` `8.72`) | `0.92x` / `0.99x`; `lazy_u8` `7.94`, `lazy_str` `8.35`, `tape_u8` `3.98` vs `dom` `4.43` |
+| `top_tweet` (`twitter.json`) | `8.97 GB/s` (`tok_u8`) | **`9.65 GB/s`** (`tok_str`) | `9.51 GB/s` (`od`) | `0.94x` / **`1.01x`**; `lazy_u8` `7.60`, `lazy_str` `7.94`, `tape_u8` `4.45` vs `dom` `4.47` |
+| `find_tweet` (`twitter.json`) | `13.67 GB/s` (`tok_u8`) | **`15.06 GB/s`** (`tok_str`) | `13.74 GB/s` (`od`) | `0.99x` / **`1.10x`**; `lazy_u8` `12.20`, `lazy_str` `13.57`, `tape_u8` **`5.16`** vs `dom` `4.62` |
+| `partial_tweets` (`twitter.json`, 100 docs) | `8.39 GB/s` (`tok_u8`) | `9.22 GB/s` (`tok_str`) | `9.32 GB/s` (`od`) | `0.90x` / `0.99x`; `lazy_u8` `5.73`, `lazy_str` `5.75`, `tape_u8` `3.50` vs `dom` `4.31` |
+| JSON Pointer (`twitter` / `citm`) | **`12.05`** (`lazy`) / **`15.10 GB/s`** (`tok`) | **`13.37`** (`lazy`) / **`15.80 GB/s`** (`tok`) | `8.70` / `14.39` (`od`) | **`1.39x`**/**`1.05x`** (`&[u8]`), **`1.54x`**/**`1.10x`** (`&str`) |
+| `canada_coords` (`canada.json`, `55,563` pts) | **`1.80`** (`pair`) / `1.50` (`gen`) | **`1.77`** (`pair`) / `1.52` (`gen`) | `1.43 GB/s` (`od`, `dom` `1.31`) | **`1.26x`** (`&[u8]`) / **`1.24x`** (`&str`) via `for_each_f64_pair` |
 
 #### 14-Corpus Per-File Breakdown (`GB/s`)
 
@@ -79,16 +93,16 @@ All numbers below are from `v0.7.0` (`HEAD 5a83eae` + `bpath-simd v0.2.0` + buil
 
 | Layer / Mode (`Suite 5`) | Query | Throughput | Setup / I/O Cost |
 | :--- | :--- | ---: | :--- |
-| `N5_TESLA_STREAM` (`JsonMask` strict `1T` / `10T`) | Selective `0.5%` | `11.02` / **`72.52 GB/s`** | `0 ms` build (`sel_fast_mt` **`61.41 GB/s`**) |
-| `N5_TESLA_STREAM` (`JsonMask` strict `1T` / `10T`) | Selective agg (`0.5%` & `>5000`) | `11.32` / **`68.10 GB/s`** | `0 ms` build (`agg_fast_mt` **`64.86 GB/s`**) |
-| `N5_TESLA_STREAM` (`NibblePrefilter` `1T`) | Selective `0.5%` | **`37.86 GB/s`** | `0 ms` build (`nib_1t`) |
-| `N5_TESLA_PACK` (`.tvj` `Block-64K` / `Clustered-64K`) | Selective `0.5%` (`JsonSig512`) | `10.76` / **`176.81 GB/s`** | Build `40.59 ms` (`99.99%` read) / `61.49 ms` (**`0.51%` read**) |
-| `N5_VENTURI_T2` (`VenturiStore` `.tvs` stripes) | Selective `0.5%` / Agg | **`2,612.43`** / **`1,793.46 GB/s`** | One-time `ingest_ndjson`: **`10.80 ms`** (**`3.62 GB/s`**) |
-| `N5_TESLA_VENTURI` Streaming (`JsonMask` + `LazyOndemand` `1T` / `10T`) | Hybrid (`status=="ok" && nvme0`) | `16.24` / **`66.28 GB/s`** | `0 ms` build |
-| `N5_TESLA_VENTURI` **`VenturiStore` Hybrid** (`DictStr` `/status` + `JsonSig512` `/msg`) | Hybrid (`status=="ok" && nvme0`) | **`1,500.21 GB/s`** | **`0.34%` read** (`RawContains -> DictStr` lowering); `open_lazy`: `29.05 ms` first / `3.54 GB/s` warm |
-| `N5_ADAPTIVE` (`AdaptiveQuery` `1T` / `10T`) | Dense (`status=="ok"`) | `1.43` / **`10.80 GB/s`** | Auto-selects `EngineRoute::VenturiLaminar` |
-| `N5_ADAPTIVE` (`AdaptiveQuery` `1T` / `10T`) | Sparse `0.5%` (`status=="error"`) | `8.14` / **`60.51 GB/s`** | Auto-selects `EngineRoute::TeslaDiode` |
-| `N5_ADAPTIVE` (`AdaptiveQuery` `1T` / `10T`) | Hybrid (`status=="ok" && nvme0`) | `7.99` / **`53.92 GB/s`** | Auto-selects `EngineRoute::TeslaDiode` |
+| `N5_TESLA_STREAM` (`JsonMask` strict `1T` / `10T`) | Selective `0.5%` | **`15.61`** / **`71.49 GB/s`** | `0 ms` build (`sel_fast_mt` **`73.19 GB/s`**) |
+| `N5_TESLA_STREAM` (`JsonMask` strict `1T` / `10T`) | Selective agg (`0.5%` & `>5000`) | **`15.70`** / **`70.85 GB/s`** | `0 ms` build (`agg_fast_mt` **`70.11 GB/s`**) |
+| `N5_TESLA_STREAM` (`NibblePrefilter` `1T`) | Selective `0.5%` | **`40.07 GB/s`** | `0 ms` build (`nib_1t`) |
+| `N5_TESLA_PACK` (`.tvj` `Block-64K` / `Clustered-64K`) | Selective `0.5%` (`JsonSig512`) | **`14.72`** / **`176.87 GB/s`** | Build `35.56 ms` (`99.99%` read) / `54.49 ms` (**`0.51%` read**) |
+| `N5_VENTURI_T2` (`VenturiStore` `.tvs` stripes) | Selective `0.5%` / Agg | **`2,404.97`** / **`1,814.26 GB/s`** | One-time `ingest_ndjson`: **`10.88 ms`** (**`3.60 GB/s`**) |
+| `N5_TESLA_VENTURI` Streaming (`JsonMask` + `LazyOndemand` `1T` / `10T`) | Hybrid (`status=="ok" && nvme0`) | **`28.42`** / **`76.45 GB/s`** | `0 ms` build (`1.75x` `1T` over `v0.7.0`) |
+| `N5_TESLA_VENTURI` **`VenturiStore` Hybrid** (`DictStr` `/status` + `JsonSig512` `/msg`) | Hybrid (`status=="ok" && nvme0`) | **`1,795.19 GB/s`** | **`0.34%` read** (`RawContains -> DictStr` lowering); `open_lazy`: `25.82 ms` first / `3.78 GB/s` warm |
+| `N5_ADAPTIVE` (`AdaptiveQuery` `1T` / `10T`) | Dense (`status=="ok"`) | **`2.13`** / **`11.27 GB/s`** | Auto-selects `EngineRoute::VenturiLaminar` |
+| `N5_ADAPTIVE` (`AdaptiveQuery` `1T` / `10T`) | Sparse `0.5%` (`status=="error"`) | **`18.10`** / **`66.60 GB/s`** | Auto-selects `EngineRoute::TeslaDiode` (**`2.22x`** `1T` over `v0.7.0`) |
+| `N5_ADAPTIVE` (`AdaptiveQuery` `1T` / `10T`) | Hybrid (`status=="ok" && nvme0`) | **`16.59`** / **`62.95 GB/s`** | Auto-selects `EngineRoute::TeslaDiode` (**`2.08x`** `1T` over `v0.7.0`) |
 
 ## In-Repo Engine Benchmarks (v0.7.0, CachyOS, AMD Ryzen 7 255, AVX-512)
 

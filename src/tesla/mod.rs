@@ -19,8 +19,9 @@ pub mod pack;
 pub mod prefilter;
 pub mod store;
 pub use mask::{
-    AndMask, ByteClass, JsonMask, MaskBranch, NumericRangeOp, compile_nibble_cover,
-    extract_f64_after_key, extract_i64_after_key, extract_str_after_key, extract_u64_after_key,
+    AndMask, ByteClass, DEFAULT_PAR_CHUNK_BYTES, DocProbeOutcome, JsonMask, LineMatch, MaskBranch,
+    NumericRangeOp, compile_nibble_cover, extract_f64_after_key, extract_i64_after_key,
+    extract_str_after_key, extract_u64_after_key, is_doc_prefilter_literal,
 };
 pub use ngram::{JsonSig512, build_query512, build_query512_any, build_sig512};
 pub use pack::{

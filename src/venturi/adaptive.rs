@@ -23,21 +23,134 @@ use super::projector::{
     ProjectorConfig, project_ndjson_par_core, project_ndjson_with_config,
     project_ndjson_with_config_bytes, project_stream_with_config,
 };
-use crate::byte_scan::trim_ndjson_line;
+use crate::byte_scan::{skip_ws, trim_ndjson_line};
 use crate::index_parser::ParserScratch;
-use crate::jsonc::{AutoFormat, has_leading_jsonc, is_jsonc_candidate, strip_jsonc_in_place};
+use crate::jsonc::{AutoFormat, is_jsonc_candidate, strip_jsonc_in_place};
 use crate::parser::JsonParseError;
-use crate::tesla::{JsonMask, cut_ndjson_units, memchr_newline, merge_buckets};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::tesla::{
+    DEFAULT_PAR_CHUNK_BYTES, DocProbeOutcome, JsonMask, NibblePrefilter, count_newlines_simd,
+    cut_ndjson_units, is_doc_prefilter_literal, memchr_newline, merge_buckets,
+};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::vec::Vec;
 
-const TESLA_CHUNK_BYTES: usize = 128 * 1024;
-const PILOT_MAX_LINES: usize = 64;
+const TESLA_CHUNK_BYTES: usize = DEFAULT_PAR_CHUNK_BYTES;
+const PILOT_WINDOW_BYTES: usize = 8 * 1024;
 const PAR_MIN_BYTES: usize = 256 * 1024;
+
+/// Single-read header classification register (`G0`: 1 prefix scan, reused by all downstream gates).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeaderFlags(u8);
+
+impl HeaderFlags {
+    const EMPTY: u8 = 1 << 0;
+    const LEADING_JSONC: u8 = 1 << 1;
+    const STREAM_VAULT: u8 = 1 << 2;
+
+    #[inline(always)]
+    fn is_empty(self) -> bool {
+        (self.0 & Self::EMPTY) != 0
+    }
+    #[inline(always)]
+    fn is_leading_jsonc(self) -> bool {
+        (self.0 & Self::LEADING_JSONC) != 0
+    }
+    #[inline(always)]
+    fn is_stream_vault(self) -> bool {
+        (self.0 & Self::STREAM_VAULT) != 0
+    }
+}
+
+#[inline(always)]
+fn trim_line_ascii(line: &[u8]) -> &[u8] {
+    let mut s = trim_ndjson_line(line);
+    while let Some(&b) = s.last()
+        && matches!(b, b' ' | b'\t' | b'\r')
+    {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+/// Decode `{ empty, leading_jsonc, stream_vault }` in a single prefix probe (`G0`).
+#[inline]
+fn probe_header(bytes: &[u8]) -> HeaderFlags {
+    if bytes.is_empty() {
+        return HeaderFlags(HeaderFlags::EMPTY);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return HeaderFlags(HeaderFlags::LEADING_JSONC);
+    }
+    let i = if matches!(bytes[0], b' ' | b'\t' | b'\n' | b'\r') {
+        skip_ws(bytes, 0)
+    } else {
+        0
+    };
+    if i >= bytes.len() {
+        return HeaderFlags(HeaderFlags::EMPTY);
+    }
+    match bytes[i] {
+        b'/' => HeaderFlags(HeaderFlags::LEADING_JSONC),
+        b'[' => HeaderFlags(HeaderFlags::STREAM_VAULT),
+        _ => {
+            let rest = &bytes[i..];
+            let first_end = memchr_newline(rest).unwrap_or(rest.len());
+            let first_trimmed = trim_line_ascii(&rest[..first_end]);
+            if first_trimmed.last().copied() != Some(b'}') {
+                HeaderFlags(HeaderFlags::STREAM_VAULT)
+            } else {
+                HeaderFlags(0)
+            }
+        }
+    }
+}
+
+/// Detect whether a `/*`-free JSONC payload is line-oriented NDJSON (each non-comment line is a
+/// complete `{...}` object, possibly with trailing `,}` or inline `//` comment).
+fn is_line_only_jsonc_ndjson(bytes: &[u8]) -> bool {
+    let mut pos = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        3
+    } else {
+        0
+    };
+    while pos < bytes.len() {
+        let rel = memchr_newline(&bytes[pos..]).unwrap_or(bytes.len() - pos);
+        let line = trim_line_ascii(&bytes[pos..pos + rel]);
+        pos += rel + usize::from(pos + rel < bytes.len());
+        if line.is_empty() || line.starts_with(b"//") {
+            continue;
+        }
+        if line[0] != b'{' {
+            return false;
+        }
+        let mut eff_end = line.len();
+        let mut in_str = false;
+        let mut k = 0usize;
+        while k < line.len() {
+            match line[k] {
+                b'\\' if in_str => k += 2,
+                b'"' => {
+                    in_str = !in_str;
+                    k += 1;
+                }
+                b'/' if !in_str && k + 1 < line.len() && line[k + 1] == b'/' => {
+                    eff_end = k;
+                    break;
+                }
+                _ => k += 1,
+            }
+        }
+        let code = trim_line_ascii(&line[..eff_end]);
+        return code.last().copied() == Some(b'}');
+    }
+    false
+}
 
 /// Selected execution engine reported by [`AdaptiveQuery`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineRoute {
+    /// Document-level Tesla rejection before Rule 0 (JSONC strip), copying, or Stage-1 parsing.
+    TeslaDocReject { predicate_idx: usize },
     /// Tesla SIMD line prefilter (`JsonMask` on predicate `predicate_idx`) feeding Venturi batching.
     TeslaDiode { predicate_idx: usize },
     /// Full single-pass Venturi columnar projection (automatic Tesla bypass on dense filters).
@@ -90,9 +203,38 @@ enum AdaptivePred<'a> {
 pub struct AdaptiveQuery<'a> {
     plan: &'a ProjectionPlan,
     preds: Vec<AdaptivePred<'a>>,
+    doc_reject_masks: Vec<(usize, u8, JsonMask)>,
+    pred_masks: Vec<(usize, JsonMask)>,
     bypass_threshold: f64,
     assume_unescaped_ascii: bool,
     cfg: ProjectorConfig,
+}
+
+#[inline]
+fn default_threshold_for_plan(n_cols: usize) -> f64 {
+    if n_cols <= 2 {
+        0.15
+    } else if n_cols >= 5 {
+        0.35
+    } else {
+        0.20
+    }
+}
+
+#[inline]
+fn compile_doc_reject_mask(literal: &[u8]) -> Option<(u8, JsonMask)> {
+    if !is_doc_prefilter_literal(literal) {
+        return None;
+    }
+    let mask = JsonMask::literal(literal)?;
+    let rank = mask
+        .branches()
+        .first()
+        .and_then(|b| b.singles.first())
+        .map_or(255u8, |&(_, byte)| {
+            crate::tesla::prefilter::JSON_PREFILTER_RANK[byte as usize]
+        });
+    Some((rank, mask))
 }
 
 #[inline]
@@ -134,40 +276,32 @@ fn compile_pred_mask(pred: &AdaptivePred<'_>, assume_unescaped: bool) -> Option<
     }
 }
 
-fn is_stream_vault_topology(bytes: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
+/// Fixed 8 KiB L1D pilot window delimited with 1 `memrchr_newline` + 1 `count_newlines_simd`
+/// (replaces up to 64 sequential `memchr_newline` calls).
+fn pilot_window_l1d(bytes: &[u8]) -> (&[u8], usize) {
+    if bytes.is_empty() {
+        return (bytes, 0);
     }
-    if i >= bytes.len() {
-        return false;
+    let cap = bytes.len().min(PILOT_WINDOW_BYTES);
+    let end = if let Some(nl) = crate::tesla::prefilter::memrchr_newline(&bytes[..cap]) {
+        nl + 1
+    } else if cap < bytes.len() {
+        memchr_newline(&bytes[cap..]).map_or(bytes.len(), |r| cap + r + 1)
+    } else {
+        bytes.len()
+    };
+    let window = &bytes[..end];
+    let mut lines = count_newlines_simd(window);
+    if window.last().copied() != Some(b'\n') && !trim_ndjson_line(window).is_empty() {
+        lines += 1;
     }
-    if bytes[i] == b'[' {
-        return true;
-    }
-    let rest = &bytes[i..];
-    let first_end = memchr_newline(rest).unwrap_or(rest.len());
-    let first_trimmed = trim_ndjson_line(&rest[..first_end]);
-    first_trimmed.last().copied() != Some(b'}')
-}
-
-fn pilot_window(bytes: &[u8], max_lines: usize) -> (&[u8], usize) {
-    let mut pos = 0usize;
-    let mut lines = 0usize;
-    while pos < bytes.len() && lines < max_lines {
-        let rel = memchr_newline(&bytes[pos..]).unwrap_or(bytes.len() - pos);
-        let line = trim_ndjson_line(&bytes[pos..pos + rel]);
-        pos += rel + usize::from(pos + rel < bytes.len());
-        if !line.is_empty() {
-            lines += 1;
-        }
-    }
-    (&bytes[..pos], lines)
+    (window, lines)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn flush_survivors_batch(
+    strip_survivors: bool,
     survivors: &mut Vec<u8>,
     surv_rows: &mut usize,
     plan: &ProjectionPlan,
@@ -182,7 +316,11 @@ fn flush_survivors_batch(
         *surv_rows = 0;
         return Ok(());
     }
-    // SAFETY: `survivors` only receives lines from UTF-8-validated `unit_bytes`.
+    if strip_survivors {
+        strip_jsonc_in_place(survivors)?;
+    }
+    // SAFETY: `survivors` only receives lines from UTF-8-validated `unit_bytes`, and
+    // `strip_jsonc_in_place` preserves UTF-8 validity.
     let s = unsafe { core::str::from_utf8_unchecked(survivors.as_slice()) };
     project_ndjson_with_config(s, plan, cfg, scratch, batch, |b| {
         AdaptiveQuery::eval_preds_on(preds, b, sel);
@@ -194,13 +332,16 @@ fn flush_survivors_batch(
 }
 
 impl<'a> AdaptiveQuery<'a> {
-    /// Construct an adaptive query over `plan` with default bypass threshold (`0.20`) and
-    /// `\uXXXX`-safe string masks.
+    /// Construct an adaptive query over `plan` with plan-width-calibrated bypass threshold
+    /// (`0.15` for `<= 2` cols, `0.20` for `3..=4` cols, `0.35` for `>= 5` cols) and
+    /// `\uXXXX`-safe pre-compiled predicate masks.
     pub fn new(plan: &'a ProjectionPlan) -> Self {
         Self {
             plan,
             preds: Vec::new(),
-            bypass_threshold: 0.20,
+            doc_reject_masks: Vec::new(),
+            pred_masks: Vec::new(),
+            bypass_threshold: default_threshold_for_plan(plan.len()),
             assume_unescaped_ascii: false,
             cfg: ProjectorConfig {
                 unique_keys_early_exit: true,
@@ -209,37 +350,143 @@ impl<'a> AdaptiveQuery<'a> {
         }
     }
 
+    fn rebuild_pred_masks(&mut self) {
+        self.pred_masks.clear();
+        for (idx, pred) in self.preds.iter().enumerate() {
+            if let Some(mask) = compile_pred_mask(pred, self.assume_unescaped_ascii) {
+                self.pred_masks.push((idx, mask));
+            }
+        }
+    }
+
+    fn push_doc_reject_mask(&mut self, pred_idx: usize, literal: &[u8]) {
+        if let Some((rank, mask)) = compile_doc_reject_mask(literal) {
+            self.doc_reject_masks.push((pred_idx, rank, mask));
+            self.doc_reject_masks.sort_by_key(|&(idx, r, _)| (r, idx));
+        }
+    }
+
+    fn push_pred_mask(&mut self, pred_idx: usize) {
+        if let Some(mask) = compile_pred_mask(&self.preds[pred_idx], self.assume_unescaped_ascii) {
+            self.pred_masks.push((pred_idx, mask));
+        }
+    }
+
     pub fn where_str_eq(mut self, pointer: &'a str, value: &'a str) -> Self {
+        let idx = self.preds.len();
         let col = self.plan.col_index(pointer);
         self.preds.push(AdaptivePred::StrEq {
             pointer,
             value,
             col,
         });
+        if col.is_some() {
+            self.push_doc_reject_mask(idx, value.as_bytes());
+        }
+        self.push_pred_mask(idx);
         self
     }
 
     pub fn where_str_contains(mut self, pointer: &'a str, needle: &'a str) -> Self {
+        let idx = self.preds.len();
         let col = self.plan.col_index(pointer);
         self.preds.push(AdaptivePred::StrContains {
             pointer,
             needle,
             col,
         });
+        if col.is_some() {
+            self.push_doc_reject_mask(idx, needle.as_bytes());
+        }
+        self.push_pred_mask(idx);
         self
     }
 
+    /// Sound single-pass fused document-level Tesla prefilter safe to run **before** Rule 0
+    /// (`is_jsonc_candidate`, `strip_jsonc_in_place`), copying, or Stage-1 parsing.
+    ///
+    /// Reads `data` once (sharing the SIMD load bus for both the literal mask and `b'\\'` guard)
+    /// and returns `Some(predicate_idx)` iff an eligible conjunctive string literal predicate is
+    /// absent from `data` AND `data` contains no backslash (`\`). Guaranteed zero false negatives.
+    #[inline]
+    pub fn try_doc_reject(&self, data: &[u8]) -> Option<usize> {
+        if data.is_empty() || self.plan.is_empty() || self.doc_reject_masks.is_empty() {
+            return None;
+        }
+        for &(pred_idx, _, ref mask) in &self.doc_reject_masks {
+            match mask.probe_doc_reject(data, b'\\') {
+                DocProbeOutcome::Rejectable => return Some(pred_idx),
+                DocProbeOutcome::HasGuardByte => return None,
+                DocProbeOutcome::Matched => {}
+            }
+        }
+        None
+    }
+
+    /// Single-pass parallel document-level Tesla rejection for large (`>= 256 KiB`) monolithic
+    /// JSON/JSONC buffers, probing both the mask and `b'\\'` in ONE parallel pass over `256 KiB`
+    /// chunks with overlap and early exit via `global_pool()`.
+    fn try_doc_reject_par(&self, data: &[u8]) -> Option<usize> {
+        if data.is_empty() || self.plan.is_empty() || self.doc_reject_masks.is_empty() {
+            return None;
+        }
+        if data.len() < PAR_MIN_BYTES * 2 || crate::pool::effective_threads() <= 1 {
+            return self.try_doc_reject(data);
+        }
+        let pool = crate::pool::global_pool();
+        let chunk_sz = DEFAULT_PAR_CHUNK_BYTES;
+        let n_chunks = data.len().div_ceil(chunk_sz);
+        for &(pred_idx, _, ref mask) in &self.doc_reject_masks {
+            let overlap = mask.max_shift();
+            let flags = AtomicU8::new(0);
+            let _ = pool.par_map_indexed(n_chunks, 2, &|i, _: &mut ()| {
+                if flags.load(Ordering::Relaxed) != 0 {
+                    return;
+                }
+                let start = i * chunk_sz;
+                let end = (start + chunk_sz + overlap).min(data.len());
+                match mask.probe_doc_reject(&data[start..end], b'\\') {
+                    DocProbeOutcome::Rejectable => {}
+                    DocProbeOutcome::Matched => {
+                        flags.fetch_or(1, Ordering::Relaxed);
+                    }
+                    DocProbeOutcome::HasGuardByte => {
+                        flags.fetch_or(2, Ordering::Relaxed);
+                    }
+                }
+            });
+            let f = flags.load(Ordering::Relaxed);
+            if f == 0 {
+                return Some(pred_idx);
+            }
+            if (f & 2) != 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Convenience boolean wrapper around [`Self::try_doc_reject`] for external callers (such as
+    /// `rgx`) that want to skip JSONC stripping, copying, or Stage-1 parsing on non-matching docs.
+    #[inline]
+    pub fn can_reject_document(&self, data: &[u8]) -> bool {
+        self.try_doc_reject(data).is_some()
+    }
+
     pub fn where_i64_gt(mut self, pointer: &'a str, bound: i64) -> Self {
+        let idx = self.preds.len();
         let col = self.plan.col_index(pointer);
         self.preds.push(AdaptivePred::I64Gt {
             pointer,
             bound,
             col,
         });
+        self.push_pred_mask(idx);
         self
     }
 
     pub fn where_i64_range(mut self, pointer: &'a str, min: i64, max: i64) -> Self {
+        let idx = self.preds.len();
         let col = self.plan.col_index(pointer);
         self.preds.push(AdaptivePred::I64Range {
             pointer,
@@ -247,6 +494,7 @@ impl<'a> AdaptiveQuery<'a> {
             max,
             col,
         });
+        self.push_pred_mask(idx);
         self
     }
 
@@ -260,8 +508,8 @@ impl<'a> AdaptiveQuery<'a> {
         self
     }
 
-    /// Set the pilot hit-ratio cutoff above which Tesla prefiltering is bypassed directly to
-    /// [`EngineRoute::VenturiLaminar`] (default `0.20`, clamped to `0.0..=1.0`).
+    /// Override the automatic plan-width bypass threshold above which Tesla prefiltering is
+    /// bypassed directly to [`EngineRoute::VenturiLaminar`] (clamped to `0.0..=1.0`).
     pub fn tesla_bypass_threshold(mut self, max_hit_ratio: f64) -> Self {
         self.bypass_threshold = max_hit_ratio.clamp(0.0, 1.0);
         self
@@ -270,7 +518,10 @@ impl<'a> AdaptiveQuery<'a> {
     /// Opt out of the fallback `\u` mask branch when the input is known not to contain Unicode
     /// escape sequences matching a filtered ASCII literal.
     pub fn assume_unescaped_ascii(mut self, yes: bool) -> Self {
-        self.assume_unescaped_ascii = yes;
+        if self.assume_unescaped_ascii != yes {
+            self.assume_unescaped_ascii = yes;
+            self.rebuild_pred_masks();
+        }
         self
     }
 
@@ -339,21 +590,22 @@ impl<'a> AdaptiveQuery<'a> {
         }
     }
 
-    fn classify_route(&self, bytes: &[u8]) -> (EngineRoute, Option<JsonMask>, usize, usize) {
-        if is_stream_vault_topology(bytes) {
+    fn classify_route_with_header<'m>(
+        &'m self,
+        bytes: &[u8],
+        hdr: HeaderFlags,
+    ) -> (EngineRoute, Option<&'m JsonMask>, usize, usize) {
+        if hdr.is_stream_vault() {
             return (EngineRoute::StreamVault, None, 0, 0);
         }
-        let (pilot, pilot_lines) = pilot_window(bytes, PILOT_MAX_LINES);
+        let (pilot, pilot_lines) = pilot_window_l1d(bytes);
         if pilot_lines == 0 {
             return (EngineRoute::VenturiLaminar, None, 0, 0);
         }
-        let mut best: Option<(usize, usize, JsonMask)> = None;
-        for (idx, pred) in self.preds.iter().enumerate() {
-            let Some(mask) = compile_pred_mask(pred, self.assume_unescaped_ascii) else {
-                continue;
-            };
+        let mut best: Option<(usize, usize, &'m JsonMask)> = None;
+        for &(idx, ref mask) in &self.pred_masks {
             let hits = mask.count_decided_lines(pilot);
-            if best.as_ref().is_none_or(|b| hits < b.1) {
+            if best.is_none_or(|b| hits < b.1) {
                 best = Some((idx, hits, mask));
                 if hits == 0 {
                     break;
@@ -380,22 +632,45 @@ impl<'a> AdaptiveQuery<'a> {
         }
     }
 
-    fn execute_seq_core<const CHECK_UTF8: bool, F: FnMut(&ColumnBatch, &SelectionMask)>(
+    #[inline(never)]
+    fn execute_seq_core<const CHECK_UTF8: bool>(
         &self,
         bytes: &[u8],
-        on_batch: &mut F,
+        hdr: HeaderFlags,
+        strip_survivors: bool,
+        on_batch: &mut dyn FnMut(&ColumnBatch, &SelectionMask),
     ) -> Result<AdaptiveStats, JsonParseError> {
-        if bytes
-            .iter()
-            .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-            || self.plan.is_empty()
-        {
+        if hdr.is_empty() || self.plan.is_empty() {
             if CHECK_UTF8 {
                 let _ = crate::utf8::validate_utf8_str(bytes)?;
             }
             return Ok(AdaptiveStats::default());
         }
-        let (route, mask_opt, pilot_lines, pilot_hits) = self.classify_route(bytes);
+        let (route, mask_opt, pilot_lines, pilot_hits) =
+            self.classify_route_with_header(bytes, hdr);
+        self.run_seq_route::<CHECK_UTF8>(
+            bytes,
+            route,
+            mask_opt,
+            pilot_lines,
+            pilot_hits,
+            strip_survivors,
+            on_batch,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_seq_route<const CHECK_UTF8: bool>(
+        &self,
+        bytes: &[u8],
+        route: EngineRoute,
+        mask_opt: Option<&JsonMask>,
+        pilot_lines: usize,
+        pilot_hits: usize,
+        strip_survivors: bool,
+        on_batch: &mut dyn FnMut(&ColumnBatch, &SelectionMask),
+    ) -> Result<AdaptiveStats, JsonParseError> {
         let mut rows_matched = 0usize;
         let mut sel = SelectionMask::default();
         match route {
@@ -434,12 +709,13 @@ impl<'a> AdaptiveQuery<'a> {
                     })
                 })?;
             }
+            EngineRoute::TeslaDocReject { .. } => {}
             EngineRoute::TeslaDiode { .. } => {
-                let mask = mask_opt.as_ref().unwrap();
+                let mask = mask_opt.unwrap();
                 let batch_rows = self.cfg.effective_batch_rows();
                 crate::pool::with_tls_scratch(|sc| {
                     crate::pool::with_tls_batch(self.plan, batch_rows, |batch| {
-                        let mut survivors = Vec::with_capacity(8192);
+                        let mut survivors = Vec::new();
                         let mut surv_rows = 0usize;
                         let mut err_out: Option<JsonParseError> = None;
                         let mut start = 0usize;
@@ -456,15 +732,29 @@ impl<'a> AdaptiveQuery<'a> {
                             if CHECK_UTF8 {
                                 crate::utf8::validate_utf8_str(unit)?;
                             }
-                            mask.for_each_matching_line(unit, |line, _| {
+                            mask.for_each_matching_line(unit, |raw_line, _| {
                                 if err_out.is_some() {
                                     return;
                                 }
+                                if survivors.capacity() == 0 {
+                                    survivors.reserve(8192);
+                                }
+                                let line = if strip_survivors
+                                    && raw_line.len() >= 3
+                                    && raw_line[0] == 0xEF
+                                    && raw_line[1] == 0xBB
+                                    && raw_line[2] == 0xBF
+                                {
+                                    &raw_line[3..]
+                                } else {
+                                    raw_line
+                                };
                                 survivors.extend_from_slice(line);
                                 survivors.push(b'\n');
                                 surv_rows += 1;
                                 if surv_rows >= batch_rows
                                     && let Err(e) = flush_survivors_batch(
+                                        strip_survivors,
                                         &mut survivors,
                                         &mut surv_rows,
                                         self.plan,
@@ -487,6 +777,7 @@ impl<'a> AdaptiveQuery<'a> {
                             }
                         }
                         flush_survivors_batch(
+                            strip_survivors,
                             &mut survivors,
                             &mut surv_rows,
                             self.plan,
@@ -506,53 +797,133 @@ impl<'a> AdaptiveQuery<'a> {
         }
         Ok(AdaptiveStats {
             route: Some(route),
-            format: AutoFormat::Json,
+            format: if strip_survivors {
+                AutoFormat::Jsonc
+            } else {
+                AutoFormat::Json
+            },
             pilot_lines,
             pilot_hits,
             rows_matched,
         })
     }
 
-    /// Execute the adaptive query on `&str`, stripping JSONC automatically when present.
+    /// Check whether `bytes` is a `/*`-free line-oriented JSONC NDJSON whose pilot selects
+    /// `TeslaDiode`, enabling zero-copy late-strip on L1D `survivors` only.
+    fn try_late_strip_jsonc_route<'m>(
+        &'m self,
+        bytes: &[u8],
+    ) -> Option<(EngineRoute, &'m JsonMask, usize, usize)> {
+        if self.pred_masks.is_empty()
+            || !is_line_only_jsonc_ndjson(bytes)
+            || NibblePrefilter::new(b"/*").is_some_and(|pf| pf.matches(bytes))
+        {
+            return None;
+        }
+        let (route, mask_opt, pilot_lines, pilot_hits) =
+            self.classify_route_with_header(bytes, HeaderFlags(0));
+        if matches!(route, EngineRoute::TeslaDiode { .. }) {
+            Some((route, mask_opt?, pilot_lines, pilot_hits))
+        } else {
+            None
+        }
+    }
+
+    /// Execute the adaptive query on `&str`, rejecting non-matching documents before Rule 0
+    /// (`is_jsonc_candidate` / `strip_jsonc_in_place` / Stage-1) whenever sound.
     pub fn execute<F: FnMut(&ColumnBatch, &SelectionMask)>(
         &self,
         input: &str,
         mut on_batch: F,
     ) -> Result<AdaptiveStats, JsonParseError> {
         let bytes = input.as_bytes();
-        if !has_leading_jsonc(bytes) {
-            match self.execute_seq_core::<false, F>(bytes, &mut on_batch) {
+        let hdr = probe_header(bytes);
+        if hdr.is_empty() || self.plan.is_empty() {
+            return Ok(AdaptiveStats::default());
+        }
+        if let Some(predicate_idx) = self.try_doc_reject(bytes) {
+            return Ok(AdaptiveStats {
+                route: Some(EngineRoute::TeslaDocReject { predicate_idx }),
+                format: AutoFormat::Json,
+                pilot_lines: 0,
+                pilot_hits: 0,
+                rows_matched: 0,
+            });
+        }
+        if !hdr.is_leading_jsonc() {
+            match self.execute_seq_core::<false>(bytes, hdr, false, &mut on_batch) {
                 Ok(st) => return Ok(st),
                 Err(e) if !is_jsonc_candidate(bytes) => return Err(e),
                 Err(_) => {}
             }
         }
+        if let Some((route, mask, pilot_lines, pilot_hits)) = self.try_late_strip_jsonc_route(bytes)
+        {
+            return self.run_seq_route::<false>(
+                bytes,
+                route,
+                Some(mask),
+                pilot_lines,
+                pilot_hits,
+                true,
+                &mut on_batch,
+            );
+        }
         let mut owned = bytes.to_vec();
         strip_jsonc_in_place(&mut owned)?;
-        let mut st = self.execute_seq_core::<false, F>(&owned, &mut on_batch)?;
+        let owned_hdr = probe_header(&owned);
+        let mut st = self.execute_seq_core::<false>(&owned, owned_hdr, false, &mut on_batch)?;
         st.format = AutoFormat::Jsonc;
         Ok(st)
     }
 
-    /// Execute the adaptive query sequentially on raw UTF-8 `&[u8]`, fusing or validating UTF-8
-    /// per chunk and falling back to JSONC normalization automatically when comments or trailing
-    /// commas exist.
+    /// Execute the adaptive query sequentially on raw UTF-8 `&[u8]`, rejecting non-matching
+    /// documents via single-pass fused Tesla before Rule 0 (`is_jsonc_candidate` / `to_vec` /
+    /// `strip_jsonc_in_place` / Stage-1) whenever sound, and falling back to JSONC normalization
+    /// automatically when comments or trailing commas exist.
     pub fn execute_bytes<F: FnMut(&ColumnBatch, &SelectionMask)>(
         &self,
         bytes: &[u8],
         mut on_batch: F,
     ) -> Result<AdaptiveStats, JsonParseError> {
-        if !has_leading_jsonc(bytes) {
-            match self.execute_seq_core::<true, F>(bytes, &mut on_batch) {
+        let hdr = probe_header(bytes);
+        if hdr.is_empty() || self.plan.is_empty() {
+            let _ = crate::utf8::validate_utf8_str(bytes)?;
+            return Ok(AdaptiveStats::default());
+        }
+        if let Some(predicate_idx) = self.try_doc_reject(bytes) {
+            return Ok(AdaptiveStats {
+                route: Some(EngineRoute::TeslaDocReject { predicate_idx }),
+                format: AutoFormat::Json,
+                pilot_lines: 0,
+                pilot_hits: 0,
+                rows_matched: 0,
+            });
+        }
+        if !hdr.is_leading_jsonc() {
+            match self.execute_seq_core::<true>(bytes, hdr, false, &mut on_batch) {
                 Ok(st) => return Ok(st),
                 Err(e) if !is_jsonc_candidate(bytes) => return Err(e),
                 Err(_) => {}
             }
         }
+        if let Some((route, mask, pilot_lines, pilot_hits)) = self.try_late_strip_jsonc_route(bytes)
+        {
+            return self.run_seq_route::<true>(
+                bytes,
+                route,
+                Some(mask),
+                pilot_lines,
+                pilot_hits,
+                true,
+                &mut on_batch,
+            );
+        }
         let _ = crate::utf8::validate_utf8_str(bytes)?;
         let mut owned = bytes.to_vec();
         strip_jsonc_in_place(&mut owned)?;
-        let mut st = self.execute_seq_core::<false, F>(&owned, &mut on_batch)?;
+        let owned_hdr = probe_header(&owned);
+        let mut st = self.execute_seq_core::<false>(&owned, owned_hdr, false, &mut on_batch)?;
         st.format = AutoFormat::Jsonc;
         Ok(st)
     }
@@ -564,27 +935,60 @@ impl<'a> AdaptiveQuery<'a> {
     >(
         &self,
         bytes: &[u8],
+        hdr: HeaderFlags,
+        strip_survivors: bool,
         on_batch: &F,
     ) -> Result<(Vec<T>, AdaptiveStats), JsonParseError> {
-        if bytes
-            .iter()
-            .all(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-            || self.plan.is_empty()
-        {
+        if hdr.is_empty() || self.plan.is_empty() {
             if CHECK_UTF8 {
                 let _ = crate::utf8::validate_utf8_str(bytes)?;
             }
             return Ok((Vec::new(), AdaptiveStats::default()));
         }
-        let (route, mask_opt, pilot_lines, pilot_hits) = self.classify_route(bytes);
+        let (route, mask_opt, pilot_lines, pilot_hits) =
+            self.classify_route_with_header(bytes, hdr);
+        self.run_par_route::<CHECK_UTF8, T, F>(
+            bytes,
+            route,
+            mask_opt,
+            pilot_lines,
+            pilot_hits,
+            strip_survivors,
+            on_batch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_par_route<
+        const CHECK_UTF8: bool,
+        T: Send,
+        F: Fn(&ColumnBatch, &SelectionMask) -> T + Sync,
+    >(
+        &self,
+        bytes: &[u8],
+        route: EngineRoute,
+        mask_opt: Option<&JsonMask>,
+        pilot_lines: usize,
+        pilot_hits: usize,
+        strip_survivors: bool,
+        on_batch: &F,
+    ) -> Result<(Vec<T>, AdaptiveStats), JsonParseError> {
         if matches!(route, EngineRoute::StreamVault)
             || bytes.len() < PAR_MIN_BYTES
             || crate::pool::effective_threads() <= 1
         {
             let mut results = Vec::new();
-            let stats = self.execute_seq_core::<CHECK_UTF8, _>(bytes, &mut |b, sel| {
-                results.push(on_batch(b, sel));
-            })?;
+            let stats = self.run_seq_route::<CHECK_UTF8>(
+                bytes,
+                route,
+                mask_opt,
+                pilot_lines,
+                pilot_hits,
+                strip_survivors,
+                &mut |b, sel| {
+                    results.push(on_batch(b, sel));
+                },
+            )?;
             return Ok((results, stats));
         }
 
@@ -614,7 +1018,7 @@ impl<'a> AdaptiveQuery<'a> {
                 ))
             }
             EngineRoute::TeslaDiode { .. } => {
-                let mask = mask_opt.as_ref().unwrap();
+                let mask = mask_opt.unwrap();
                 let batch_rows = self.cfg.effective_batch_rows();
                 let units = cut_ndjson_units(bytes, TESLA_CHUNK_BYTES);
                 let total_matched = AtomicUsize::new(0);
@@ -629,29 +1033,45 @@ impl<'a> AdaptiveQuery<'a> {
                         if CHECK_UTF8 {
                             crate::utf8::validate_utf8_str(chunk)?;
                         }
-                        let (sc, batch, sel, survivors) = tls.get_or_insert_with(|| {
-                            (
-                                ParserScratch::for_tokens(16 * 1024),
-                                ColumnBatch::with_capacity(self.plan, batch_rows),
-                                SelectionMask::default(),
-                                Vec::with_capacity(8192),
-                            )
-                        });
-                        batch.reconfigure(self.plan, batch_rows);
-                        survivors.clear();
                         let mut surv_rows = 0usize;
                         let mut local = Vec::new();
                         let mut matched_here = 0usize;
                         let mut err_out: Option<JsonParseError> = None;
-                        mask.for_each_matching_line(chunk, |line, _| {
+                        let mut initialized = false;
+                        // Phase 1 (`pos == 0`) fast-miss jump: 0-hit chunks skip TLS scratch/batch init!
+                        mask.for_each_matching_line(chunk, |raw_line, _| {
                             if err_out.is_some() {
                                 return;
                             }
+                            let (sc, batch, sel, survivors) = tls.get_or_insert_with(|| {
+                                (
+                                    ParserScratch::for_tokens(16 * 1024),
+                                    ColumnBatch::with_capacity(self.plan, batch_rows),
+                                    SelectionMask::default(),
+                                    Vec::with_capacity(8192),
+                                )
+                            });
+                            if !initialized {
+                                batch.reconfigure(self.plan, batch_rows);
+                                survivors.clear();
+                                initialized = true;
+                            }
+                            let line = if strip_survivors
+                                && raw_line.len() >= 3
+                                && raw_line[0] == 0xEF
+                                && raw_line[1] == 0xBB
+                                && raw_line[2] == 0xBF
+                            {
+                                &raw_line[3..]
+                            } else {
+                                raw_line
+                            };
                             survivors.extend_from_slice(line);
                             survivors.push(b'\n');
                             surv_rows += 1;
                             if surv_rows >= batch_rows
                                 && let Err(e) = flush_survivors_batch(
+                                    strip_survivors,
                                     survivors,
                                     &mut surv_rows,
                                     self.plan,
@@ -672,20 +1092,24 @@ impl<'a> AdaptiveQuery<'a> {
                         if let Some(e) = err_out {
                             return Err(e);
                         }
-                        flush_survivors_batch(
-                            survivors,
-                            &mut surv_rows,
-                            self.plan,
-                            self.cfg,
-                            sc,
-                            batch,
-                            &self.preds,
-                            sel,
-                            &mut |b, sm| {
-                                matched_here += sm.count_ones();
-                                local.push(on_batch(b, sm));
-                            },
-                        )?;
+                        if initialized {
+                            let (sc, batch, sel, survivors) = tls.as_mut().unwrap();
+                            flush_survivors_batch(
+                                strip_survivors,
+                                survivors,
+                                &mut surv_rows,
+                                self.plan,
+                                self.cfg,
+                                sc,
+                                batch,
+                                &self.preds,
+                                sel,
+                                &mut |b, sm| {
+                                    matched_here += sm.count_ones();
+                                    local.push(on_batch(b, sm));
+                                },
+                            )?;
+                        }
                         total_matched.fetch_add(matched_here, Ordering::Relaxed);
                         Ok((u.claim_idx, local))
                     },
@@ -698,36 +1122,99 @@ impl<'a> AdaptiveQuery<'a> {
                     merge_buckets(buckets),
                     AdaptiveStats {
                         route: Some(route),
-                        format: AutoFormat::Json,
+                        format: if strip_survivors {
+                            AutoFormat::Jsonc
+                        } else {
+                            AutoFormat::Json
+                        },
                         pilot_lines,
                         pilot_hits,
                         rows_matched: total_matched.load(Ordering::Relaxed),
                     },
                 ))
             }
-            EngineRoute::StreamVault => unreachable!(),
+            EngineRoute::StreamVault | EngineRoute::TeslaDocReject { .. } => unreachable!(),
         }
     }
 
     /// Execute the adaptive query in parallel across cores over raw UTF-8 `&[u8]`, preserving
-    /// document chunk order, validating UTF-8 cleanly, and falling back to JSONC normalization
-    /// automatically when comments or trailing commas are present.
+    /// document chunk order, rejecting non-matching documents before Rule 0 whenever sound, and
+    /// falling back to JSONC normalization automatically when comments or trailing commas are present.
     pub fn execute_par_bytes<T: Send, F: Fn(&ColumnBatch, &SelectionMask) -> T + Sync>(
         &self,
         bytes: &[u8],
         on_batch: F,
     ) -> Result<(Vec<T>, AdaptiveStats), JsonParseError> {
-        if !has_leading_jsonc(bytes) {
-            match self.execute_par_core::<true, T, F>(bytes, &on_batch) {
+        let hdr = probe_header(bytes);
+        if hdr.is_empty() || self.plan.is_empty() {
+            let _ = crate::utf8::validate_utf8_str(bytes)?;
+            return Ok((Vec::new(), AdaptiveStats::default()));
+        }
+        let is_small_or_seq = bytes.len() < PAR_MIN_BYTES || crate::pool::effective_threads() <= 1;
+        if is_small_or_seq {
+            if let Some(predicate_idx) = self.try_doc_reject(bytes) {
+                return Ok((
+                    Vec::new(),
+                    AdaptiveStats {
+                        route: Some(EngineRoute::TeslaDocReject { predicate_idx }),
+                        format: AutoFormat::Json,
+                        pilot_lines: 0,
+                        pilot_hits: 0,
+                        rows_matched: 0,
+                    },
+                ));
+            }
+        } else if (hdr.is_leading_jsonc() || hdr.is_stream_vault())
+            && let Some(predicate_idx) = self.try_doc_reject_par(bytes)
+        {
+            return Ok((
+                Vec::new(),
+                AdaptiveStats {
+                    route: Some(EngineRoute::TeslaDocReject { predicate_idx }),
+                    format: AutoFormat::Json,
+                    pilot_lines: 0,
+                    pilot_hits: 0,
+                    rows_matched: 0,
+                },
+            ));
+        }
+        if !hdr.is_leading_jsonc() {
+            match self.execute_par_core::<true, T, F>(bytes, hdr, false, &on_batch) {
                 Ok(out) => return Ok(out),
                 Err(e) if !is_jsonc_candidate(bytes) => return Err(e),
                 Err(_) => {}
             }
+            if !is_small_or_seq && let Some(predicate_idx) = self.try_doc_reject_par(bytes) {
+                return Ok((
+                    Vec::new(),
+                    AdaptiveStats {
+                        route: Some(EngineRoute::TeslaDocReject { predicate_idx }),
+                        format: AutoFormat::Json,
+                        pilot_lines: 0,
+                        pilot_hits: 0,
+                        rows_matched: 0,
+                    },
+                ));
+            }
+        }
+        if let Some((route, mask, pilot_lines, pilot_hits)) = self.try_late_strip_jsonc_route(bytes)
+        {
+            return self.run_par_route::<true, T, F>(
+                bytes,
+                route,
+                Some(mask),
+                pilot_lines,
+                pilot_hits,
+                true,
+                &on_batch,
+            );
         }
         let _ = crate::utf8::validate_utf8_str(bytes)?;
         let mut owned = bytes.to_vec();
         strip_jsonc_in_place(&mut owned)?;
-        let (out, mut st) = self.execute_par_core::<false, T, F>(&owned, &on_batch)?;
+        let owned_hdr = probe_header(&owned);
+        let (out, mut st) =
+            self.execute_par_core::<false, T, F>(&owned, owned_hdr, false, &on_batch)?;
         st.format = AutoFormat::Jsonc;
         Ok((out, st))
     }
@@ -905,10 +1392,17 @@ mod tests {
         assert_eq!(arr_ids, vec![10]);
 
         // 6) Invalid UTF-8 rejected in both TeslaDiode and VenturiLaminar routes
+        let mut invalid_diode = String::new();
+        for i in 0..32u64 {
+            let st = if i == 31 { "error" } else { "ok" };
+            let _ = writeln!(invalid_diode, "{{\"id\":{i},\"status\":\"{st}\"}}");
+        }
+        let mut invalid_diode_bytes = invalid_diode.into_bytes();
+        invalid_diode_bytes.extend_from_slice(b"{\"id\":99,\"status\":\"ok\",\"x\":\"\xFF\"}\n");
         assert!(
             AdaptiveQuery::new(&plan_sel)
                 .where_str_eq("/status", "error")
-                .execute_bytes(b"{\"id\":1,\"status\":\"ok\",\"x\":\"\xFF\"}\n", |_, _| {})
+                .execute_bytes(&invalid_diode_bytes, |_, _| {})
                 .is_err()
         );
         assert!(
@@ -917,5 +1411,165 @@ mod tests {
                 .execute_bytes(b"{\"id\":1,\"status\":\"ok\",\"x\":\"\x80\"}\n", |_, _| {})
                 .is_err()
         );
+    }
+
+    #[test]
+    fn adaptive_tesla_doc_reject_pre_rule0_and_soundness() {
+        use crate::tesla::{AndMask, is_doc_prefilter_literal};
+
+        let plan = ProjectionPlan::compile(&[
+            ColSpec {
+                pointer: "/id",
+                kind: ColKind::U64,
+            },
+            ColSpec {
+                pointer: "/status",
+                kind: ColKind::DictStr,
+            },
+            ColSpec {
+                pointer: "/msg",
+                kind: ColKind::RawStr,
+            },
+        ])
+        .unwrap();
+
+        // 1) Malformed JSONC (unterminated block comment + broken syntax) WITHOUT match
+        //    must be rejected via TeslaDocReject before Rule 0 strip or Stage-1 parsing!
+        let malformed_jsonc = b"// leading comment\n/* unterminated block comment\n{\n  \"id\": 1,\n  \"status\": \"ok\",\n  broken_syntax: ???\n";
+        let q_err = AdaptiveQuery::new(&plan).where_str_eq("/status", "error");
+        assert!(q_err.can_reject_document(malformed_jsonc));
+
+        let mut hits = 0usize;
+        let st_str = q_err
+            .execute(core::str::from_utf8(malformed_jsonc).unwrap(), |_, _| {
+                hits += 1;
+            })
+            .expect("malformed JSONC without match must be rejected before strip/parse");
+        assert_eq!(
+            st_str.route,
+            Some(EngineRoute::TeslaDocReject { predicate_idx: 0 })
+        );
+        assert_eq!(st_str.rows_matched, 0);
+        assert_eq!(hits, 0);
+
+        let st_bytes = q_err
+            .execute_bytes(malformed_jsonc, |_, _| hits += 1)
+            .expect("execute_bytes must reject malformed JSONC without match");
+        assert_eq!(
+            st_bytes.route,
+            Some(EngineRoute::TeslaDocReject { predicate_idx: 0 })
+        );
+        assert_eq!(st_bytes.rows_matched, 0);
+
+        let (par_out, st_par) = q_err
+            .execute_par_bytes(malformed_jsonc, |_, sel| sel.count_ones())
+            .expect("execute_par_bytes must reject malformed JSONC without match");
+        assert!(par_out.is_empty());
+        assert_eq!(
+            st_par.route,
+            Some(EngineRoute::TeslaDocReject { predicate_idx: 0 })
+        );
+
+        // Monolithic root array without match rejected before StreamVault
+        let mono_arr =
+            br#"[{"id":1,"status":"ok","msg":"fine"},{"id":2,"status":"warn","msg":"ok"}]"#;
+        let st_mono = q_err.execute_bytes(mono_arr, |_, _| hits += 1).unwrap();
+        assert_eq!(
+            st_mono.route,
+            Some(EngineRoute::TeslaDocReject { predicate_idx: 0 })
+        );
+        assert_eq!(hits, 0);
+
+        // 2) Soundness: JSONC containing `\uXXXX` escape matching `"error"` MUST NOT be rejected!
+        let escaped_jsonc = br#"// JSONC config with escaped value
+[
+  { "id": 42, "status": "err\u006fr", "msg": "disk", },
+  { "id": 43, "status": "ok", "msg": "fine", },
+]
+"#;
+        assert!(!q_err.can_reject_document(escaped_jsonc));
+        let mut found_ids = Vec::new();
+        let st_esc = q_err
+            .execute_bytes(escaped_jsonc, |b, sel| {
+                b.collect_u64(0, sel, &mut found_ids);
+            })
+            .unwrap();
+        assert_eq!(st_esc.format, AutoFormat::Jsonc);
+        assert_eq!(st_esc.route, Some(EngineRoute::StreamVault));
+        assert_eq!(found_ids, vec![42]);
+
+        // 3) Soundness: literals containing structural punctuation or spaces are NOT eligible.
+        for bad in [
+            b"a,b".as_slice(),
+            b"a{b",
+            b"a}b",
+            b"a[b",
+            b"a]b",
+            b"a:b",
+            b"a\"b",
+            b"a/b",
+            b"a=b",
+            b"a\\b",
+            b"hello world",
+            b"line\nbreak",
+        ] {
+            assert!(!is_doc_prefilter_literal(bad), "should reject {:?}", bad);
+            let m = JsonMask::literal(bad).unwrap();
+            assert!(!m.is_doc_prefilter_eligible());
+            assert!(!m.can_reject_document_before_strip(b"{}"));
+        }
+        assert!(is_doc_prefilter_literal(b"nvme0_timeout"));
+        let q_ineligible = AdaptiveQuery::new(&plan).where_str_contains("/msg", "a/b");
+        assert!(!q_ineligible.can_reject_document(malformed_jsonc));
+        assert!(
+            q_ineligible
+                .execute_bytes(malformed_jsonc, |_, _| {})
+                .is_err(),
+            "ineligible literal must NOT skip strip/parse"
+        );
+
+        // 4) Direct consumer helper APIs (`JsonMask` & `AndMask`)
+        let m_ok = JsonMask::any_literal(&[b"nvme0", b"timeout"]).unwrap();
+        assert!(m_ok.is_doc_prefilter_eligible());
+        assert!(m_ok.can_reject_document_before_strip(malformed_jsonc));
+        assert!(!m_ok.can_reject_document_before_strip(escaped_jsonc)); // has `\`
+        assert!(!m_ok.can_reject_document_before_strip(b"{\"msg\":\"nvme0\"}")); // has match
+
+        let and_m = AndMask::from_masks(vec![
+            JsonMask::literal(b"ok").unwrap(),
+            JsonMask::literal(b"nvme0").unwrap(),
+        ])
+        .unwrap();
+        assert!(and_m.can_reject_document_before_strip(mono_arr));
+        assert!(!and_m.can_reject_document_before_strip(escaped_jsonc));
+
+        // 5) FPGA Write Clock-Gating: line-only JSONC NDJSON (no `/*`) strips ONLY survivors!
+        let mut jc_nd = String::from("\u{feff}// NDJSON JSONC header (no block comments)\n");
+        jc_nd.push_str("// comment mentioning \"error\" must NOT produce a false positive\n");
+        let mut exp_jc_ids = Vec::new();
+        for i in 0..300u64 {
+            let st = if i % 60 == 7 {
+                exp_jc_ids.push(i);
+                "error"
+            } else {
+                "ok"
+            };
+            let _ = writeln!(
+                jc_nd,
+                "{{\"id\":{i},\"status\":\"{st}\",\"msg\":\"tick\",}} // inline comment {i}"
+            );
+        }
+        let mut got_jc_ids = Vec::new();
+        let st_late = q_err
+            .execute_bytes(jc_nd.as_bytes(), |b, sel| {
+                b.collect_u64(0, sel, &mut got_jc_ids);
+            })
+            .unwrap();
+        assert_eq!(st_late.format, AutoFormat::Jsonc);
+        assert_eq!(
+            st_late.route,
+            Some(EngineRoute::TeslaDiode { predicate_idx: 0 })
+        );
+        assert_eq!(got_jc_ids, exp_jc_ids);
     }
 }
