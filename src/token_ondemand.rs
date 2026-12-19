@@ -12,7 +12,7 @@ use crate::index_parser::{
 use crate::json_scan::{self, CompactIndex, span_may_have_backslash};
 use crate::numparse::{
     parse_number_f64_bounded, parse_number_f64_cold, parse_number_f64_fast,
-    parse_number_ptr_bounded,
+    parse_number_ptr_bounded, parse_number_ptr_bounded_in,
 };
 use crate::ondemand::fast_uint_digits;
 use crate::parser::JsonParseError;
@@ -25,6 +25,216 @@ use core::str;
 pub(crate) enum DecodedStr<'a, 'b> {
     Borrowed(&'a str),
     Unescaped(&'b str),
+}
+
+#[cold]
+#[inline(never)]
+fn cold_err_static(doc: &[u8], pos: usize, msg: &'static str) -> JsonParseError {
+    error_at_static(doc, pos, msg)
+}
+
+#[cold]
+#[inline(never)]
+fn cold_err_unexpected(doc: &[u8], pos: usize, what: &'static str, b: u8) -> JsonParseError {
+    error_at(doc, pos, format!("Expected {what}, found '{}'", b as char))
+}
+
+#[cold]
+#[inline(never)]
+fn cold_field_not_found(
+    doc: &[u8],
+    doc_len: usize,
+    start_tp: *const u32,
+    start_te: *const u32,
+) -> JsonParseError {
+    let fallback_pos = if start_tp < start_te {
+        unsafe { *start_tp as usize }
+    } else {
+        doc_len
+    };
+    error_at_static(doc, fallback_pos, "Field not found")
+}
+
+#[derive(Clone, Copy)]
+enum StaticTokErr {
+    UntermObj,
+    ExpectedCommaOrBrace,
+    ExpectedQuote,
+    ExpectedValue,
+    CtrlInString,
+}
+
+#[derive(Clone, Copy)]
+enum TokErr {
+    Static { pos: u32, kind: StaticTokErr },
+    EscapedKey { kp: u32, colon_pos: u32 },
+    SlowKey { kp: u32, colon_pos: u32 },
+}
+
+const _: () = assert!(core::mem::size_of::<Result<bool, TokErr>>() <= 16);
+
+#[cold]
+#[inline(never)]
+fn tok_err_to_parse(
+    cur: &mut TokenOndemand<'_, '_>,
+    err: TokErr,
+    target: &[u8],
+    target_clean: bool,
+) -> JsonParseError {
+    match err {
+        TokErr::Static { pos, kind } => {
+            let msg = match kind {
+                StaticTokErr::UntermObj => "Unterminated object",
+                StaticTokErr::ExpectedCommaOrBrace => "Expected ',' or '}'",
+                StaticTokErr::ExpectedQuote => "Expected '\"'",
+                StaticTokErr::ExpectedValue => "Expected value",
+                StaticTokErr::CtrlInString => "Unescaped control character in string",
+            };
+            error_at_static(cur.doc, pos as usize, msg)
+        }
+        TokErr::EscapedKey { kp, colon_pos } => {
+            match match_escaped_token_key(cur, kp as usize, colon_pos as usize, target) {
+                Err(e) => e,
+                Ok(_) => error_at_static(cur.doc, kp as usize, "Invalid escape sequence"),
+            }
+        }
+        TokErr::SlowKey { kp, colon_pos } => {
+            match match_key_slow_token(cur, kp as usize, colon_pos as usize, target, target_clean) {
+                Err(e) => e,
+                Ok(_) => error_at_static(cur.doc, kp as usize, "Expected '\"'"),
+            }
+        }
+    }
+}
+
+#[inline(always)]
+const fn is_clean_target(target: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < target.len() {
+        let c = target[i];
+        if c == b'\\' || c < 0x20 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+pub(crate) unsafe fn match_key_bytes_fast(q: *const u8, target: &[u8]) -> bool {
+    let n = target.len();
+    let tp = target.as_ptr();
+    unsafe {
+        match n {
+            0 => true,
+            1 => *q == *tp,
+            2 => (q as *const u16).read_unaligned() == (tp as *const u16).read_unaligned(),
+            3 => {
+                (((q as *const u16).read_unaligned() ^ (tp as *const u16).read_unaligned())
+                    | u16::from(*q.add(2) ^ *tp.add(2)))
+                    == 0
+            }
+            4 => (q as *const u32).read_unaligned() == (tp as *const u32).read_unaligned(),
+            5..=7 => {
+                (((q as *const u32).read_unaligned() ^ (tp as *const u32).read_unaligned())
+                    | ((q.add(n - 4) as *const u32).read_unaligned()
+                        ^ (tp.add(n - 4) as *const u32).read_unaligned()))
+                    == 0
+            }
+            8 => (q as *const u64).read_unaligned() == (tp as *const u64).read_unaligned(),
+            9..=16 => {
+                (((q as *const u64).read_unaligned() ^ (tp as *const u64).read_unaligned())
+                    | ((q.add(n - 8) as *const u64).read_unaligned()
+                        ^ (tp.add(n - 8) as *const u64).read_unaligned()))
+                    == 0
+            }
+            _ => core::slice::from_raw_parts(q, n) == target,
+        }
+    }
+}
+
+/// Match `"` + `target` + `"` starting at `p`.
+///
+/// # Safety
+/// Caller must ensure `p..p.add(target.len() + 2)` is within `cur.doc`.
+#[inline(always)]
+unsafe fn match_quoted_key_fast(p: *const u8, target: &[u8]) -> bool {
+    let n = target.len();
+    unsafe {
+        match n {
+            0 => (p as *const u16).read_unaligned().to_le() == u16::from_le_bytes(*b"\"\""),
+            1 => {
+                (p as *const u16).read_unaligned().to_le()
+                    == u16::from_le_bytes([b'"', *target.get_unchecked(0)])
+                    && *p.add(2) == b'"'
+            }
+            2 => {
+                let want = u32::from_le_bytes([
+                    b'"',
+                    *target.get_unchecked(0),
+                    *target.get_unchecked(1),
+                    b'"',
+                ]);
+                (p as *const u32).read_unaligned().to_le() == want
+            }
+            3..=5 => {
+                let head = u32::from_le_bytes([
+                    b'"',
+                    *target.get_unchecked(0),
+                    *target.get_unchecked(1),
+                    *target.get_unchecked(2),
+                ]);
+                let tail = u32::from_le_bytes([
+                    *target.get_unchecked(n - 3),
+                    *target.get_unchecked(n - 2),
+                    *target.get_unchecked(n - 1),
+                    b'"',
+                ]);
+                (((p as *const u32).read_unaligned().to_le() ^ head)
+                    | ((p.add(n - 2) as *const u32).read_unaligned().to_le() ^ tail))
+                    == 0
+            }
+            6 => {
+                let want = u64::from_le_bytes([
+                    b'"',
+                    *target.get_unchecked(0),
+                    *target.get_unchecked(1),
+                    *target.get_unchecked(2),
+                    *target.get_unchecked(3),
+                    *target.get_unchecked(4),
+                    *target.get_unchecked(5),
+                    b'"',
+                ]);
+                (p as *const u64).read_unaligned().to_le() == want
+            }
+            7..=14 => {
+                let head = u64::from_le_bytes([
+                    b'"',
+                    *target.get_unchecked(0),
+                    *target.get_unchecked(1),
+                    *target.get_unchecked(2),
+                    *target.get_unchecked(3),
+                    *target.get_unchecked(4),
+                    *target.get_unchecked(5),
+                    *target.get_unchecked(6),
+                ]);
+                let tail = u64::from_le_bytes([
+                    *target.get_unchecked(n - 7),
+                    *target.get_unchecked(n - 6),
+                    *target.get_unchecked(n - 5),
+                    *target.get_unchecked(n - 4),
+                    *target.get_unchecked(n - 3),
+                    *target.get_unchecked(n - 2),
+                    *target.get_unchecked(n - 1),
+                    b'"',
+                ]);
+                (((p as *const u64).read_unaligned().to_le() ^ head)
+                    | ((p.add(n - 6) as *const u64).read_unaligned().to_le() ^ tail))
+                    == 0
+            }
+            _ => *p == b'"' && *p.add(1 + n) == b'"' && match_key_bytes_fast(p.add(1), target),
+        }
+    }
 }
 
 /// Byte offset span (`[open + 1 .. close]`) of an unvalidated JSON string literal.
@@ -156,6 +366,12 @@ impl<'a, 's> TokenOndemand<'a, 's> {
     #[inline(always)]
     pub(crate) fn tok_ptr(&self) -> *const u32 {
         self.tok_ptr
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) unsafe fn set_tok_ptr(&mut self, tp: *const u32) {
+        self.tok_ptr = tp;
     }
 
     #[allow(dead_code)]
@@ -387,7 +603,7 @@ impl<'a, 's> TokenOndemand<'a, 's> {
     #[inline(always)]
     fn at(&self) -> Result<(usize, u8), JsonParseError> {
         if self.tok_ptr >= self.tok_end {
-            return Err(error_at_static(
+            return Err(cold_err_static(
                 self.doc,
                 self.doc_len,
                 "Unexpected end of input",
@@ -429,6 +645,18 @@ impl<'c, 'a, 's> TokenValue<'c, 'a, 's> {
             .unwrap_or_else(|| token_value_consumed())
     }
 
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn from_cur(cur: &'c mut TokenOndemand<'a, 's>) -> Self {
+        Self { cur: Some(cur) }
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn into_cur(mut self) -> &'c mut TokenOndemand<'a, 's> {
+        self.take_cur()
+    }
+
     #[inline(always)]
     fn take_cur(&mut self) -> &'c mut TokenOndemand<'a, 's> {
         self.cur.take().unwrap_or_else(|| token_value_consumed())
@@ -438,6 +666,29 @@ impl<'c, 'a, 's> TokenValue<'c, 'a, 's> {
     #[inline(always)]
     pub(crate) fn tok_ptr(&self) -> *const u32 {
         self.cur_ref().tok_ptr
+    }
+
+    /// Borrow a zero-copy `&'a str` directly from the input slice without touching any scratch buffer.
+    ///
+    /// Returns `Ok(Ok(s))` on clean unescaped strings, `Ok(Err(true))` if the string contains escapes,
+    /// and `Ok(Err(false))` if the token is not a string.
+    #[inline(always)]
+    pub(crate) fn into_borrowed_str_only(
+        mut self,
+    ) -> Result<Result<&'a str, bool>, JsonParseError> {
+        let cur = self.take_cur();
+        let Some((cs, close)) = Self::str_span_of(cur)? else {
+            return Ok(Err(false));
+        };
+        if cur.has_backslash
+            && span_may_have_backslash(cur.bs_block_bits, cs, close)
+            && find_backslash_swar(unsafe { cur.doc.get_unchecked(cs..close) }).is_some()
+        {
+            return Ok(Err(true));
+        }
+        Ok(Ok(unsafe {
+            str::from_utf8_unchecked(cur.doc.get_unchecked(cs..close))
+        }))
     }
 
     /// Inspect the first byte of the current value without consuming it.
@@ -474,7 +725,7 @@ impl<'c, 'a, 's> TokenValue<'c, 'a, 's> {
         let cur = self.take_cur();
         let (pos, b) = cur.at()?;
         if b != b'{' {
-            return Err(error_at_static(cur.doc, pos, "Expected object"));
+            return Err(cold_err_static(cur.doc, pos, "Expected object"));
         }
         cur.tok_ptr = unsafe { cur.tok_ptr.add(1) };
         if cur.tok_ptr < cur.tok_end {
@@ -501,7 +752,7 @@ impl<'c, 'a, 's> TokenValue<'c, 'a, 's> {
         let cur = self.take_cur();
         let (pos, b) = cur.at()?;
         if b != b'[' {
-            return Err(error_at_static(cur.doc, pos, "Expected array"));
+            return Err(cold_err_static(cur.doc, pos, "Expected array"));
         }
         cur.tok_ptr = unsafe { cur.tok_ptr.add(1) };
         if cur.tok_ptr < cur.tok_end {
@@ -777,14 +1028,14 @@ impl<'c, 'a, 's> TokenValue<'c, 'a, 's> {
             if let Some(v) = fast_uint_digits(cur.doc, pos, end_bound, 18) {
                 return Ok(Some(crate::value::Number::I64(v as i64)));
             }
-            return parse_number_ptr_bounded(cur.doc, pos, end_bound)
+            return parse_number_ptr_bounded_in(cur.doc, pos, end_bound, cur.in_bmi)
                 .map(Some)
                 .map_err(|e| error_at_static(cur.doc, pos, e));
         }
         if b == b'-' {
             cur.tok_ptr = tp_next;
             let end_bound = unsafe { *tp_next as usize };
-            return parse_number_ptr_bounded(cur.doc, pos, end_bound)
+            return parse_number_ptr_bounded_in(cur.doc, pos, end_bound, cur.in_bmi)
                 .map(Some)
                 .map_err(|e| error_at_static(cur.doc, pos, e));
         }
@@ -962,11 +1213,332 @@ impl Drop for ObjectCursor<'_, '_, '_> {
     }
 }
 
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+#[inline(never)]
+unsafe fn seek_field_core_bmi(
+    cur: &mut TokenOndemand<'_, '_>,
+    closed: &mut bool,
+    expect_sep: &mut bool,
+    target: &[u8],
+    target_clean: bool,
+) -> Result<bool, TokErr> {
+    seek_field_core_impl(cur, closed, expect_sep, target, target_clean)
+}
+
+#[inline(never)]
+fn seek_field_core(
+    cur: &mut TokenOndemand<'_, '_>,
+    closed: &mut bool,
+    expect_sep: &mut bool,
+    target: &[u8],
+    target_clean: bool,
+) -> Result<bool, TokErr> {
+    seek_field_core_impl(cur, closed, expect_sep, target, target_clean)
+}
+
+#[inline(always)]
+fn seek_field_core_impl(
+    cur: &mut TokenOndemand<'_, '_>,
+    closed: &mut bool,
+    expect_sep: &mut bool,
+    target: &[u8],
+    target_clean: bool,
+) -> Result<bool, TokErr> {
+    let (dp, te, doc_len) = (cur.doc_ptr, cur.tok_end, cur.doc_len);
+    let mut tp = cur.tok_ptr;
+    if *expect_sep {
+        if tp >= te {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Err(TokErr::Static {
+                pos: doc_len as u32,
+                kind: StaticTokErr::UntermObj,
+            });
+        }
+        let sp = unsafe { *tp as usize };
+        let sep = unsafe { *dp.add(sp) };
+        tp = unsafe { tp.add(1) };
+        if sep == b',' {
+            *expect_sep = false;
+        } else if sep == b'}' {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Ok(false);
+        } else {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Err(TokErr::Static {
+                pos: sp as u32,
+                kind: StaticTokErr::ExpectedCommaOrBrace,
+            });
+        }
+    }
+    let tlen = target.len();
+    loop {
+        let rem_bytes = (te as usize).wrapping_sub(tp as usize);
+        if rem_bytes < 8 {
+            cur.tok_ptr = tp;
+            *closed = true;
+            if rem_bytes >= 4 {
+                let kp = unsafe { *tp as usize };
+                if unsafe { *dp.add(kp) } != b'"' {
+                    return Err(TokErr::Static {
+                        pos: kp as u32,
+                        kind: StaticTokErr::ExpectedQuote,
+                    });
+                }
+                cur.tok_ptr = unsafe { tp.add(1) };
+            }
+            return Err(TokErr::Static {
+                pos: doc_len as u32,
+                kind: StaticTokErr::UntermObj,
+            });
+        }
+        let kp = unsafe { *tp as usize };
+        if unsafe { *dp.add(kp) } != b'"' {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Err(TokErr::Static {
+                pos: kp as u32,
+                kind: StaticTokErr::ExpectedQuote,
+            });
+        }
+        let colon_pos = unsafe { *tp.add(1) as usize };
+        if unsafe { *dp.add(colon_pos) } != b':' {
+            cur.tok_ptr = unsafe { tp.add(2) };
+            *closed = true;
+            return Err(TokErr::Static {
+                pos: colon_pos as u32,
+                kind: StaticTokErr::ExpectedCommaOrBrace,
+            });
+        }
+        tp = unsafe { tp.add(2) };
+        let matched = if target_clean
+            && colon_pos.saturating_sub(kp + 2) >= tlen
+            && unsafe { match_quoted_key_fast(dp.add(kp), target) }
+        {
+            if cur.has_ctrl_error
+                && let Some(rel) =
+                    find_ctrl_swar(unsafe { core::slice::from_raw_parts(dp.add(kp + 1), tlen) })
+            {
+                cur.tok_ptr = tp;
+                *closed = true;
+                return Err(TokErr::Static {
+                    pos: (kp + 1 + rel) as u32,
+                    kind: StaticTokErr::CtrlInString,
+                });
+            }
+            true
+        } else if target_clean {
+            if cur.has_backslash
+                && colon_pos.saturating_sub(kp + 2) > tlen
+                && {
+                    let first_c = unsafe { *dp.add(kp + 1) };
+                    first_c == b'\\' || (tlen > 0 && first_c == target[0])
+                }
+                && span_may_have_backslash(cur.bs_block_bits, kp + 1, kp + 2 + tlen)
+                && unsafe { ptr_has_backslash(dp.add(kp + 1), dp.add(kp + 2 + tlen)) }
+            {
+                match match_escaped_token_key(cur, kp, colon_pos, target) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        cur.tok_ptr = tp;
+                        *closed = true;
+                        return Err(TokErr::EscapedKey {
+                            kp: kp as u32,
+                            colon_pos: colon_pos as u32,
+                        });
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            match match_key_slow_token(cur, kp, colon_pos, target, target_clean) {
+                Ok(m) => m,
+                Err(_) => {
+                    cur.tok_ptr = tp;
+                    *closed = true;
+                    return Err(TokErr::SlowKey {
+                        kp: kp as u32,
+                        colon_pos: colon_pos as u32,
+                    });
+                }
+            }
+        };
+        if matched {
+            cur.tok_ptr = tp;
+            *expect_sep = true;
+            return Ok(true);
+        }
+        let after_bytes = (te as usize).wrapping_sub(tp as usize);
+        if after_bytes >= 8 {
+            let vp = unsafe { *tp as usize };
+            let vb = unsafe { *dp.add(vp) };
+            if (vb | 0x20) != b'{' {
+                if vb != b'"' && matches!(vb, b'}' | b']' | b',' | b':') {
+                    cur.tok_ptr = unsafe { tp.add(1) };
+                    *closed = true;
+                    return Err(TokErr::Static {
+                        pos: vp as u32,
+                        kind: StaticTokErr::ExpectedValue,
+                    });
+                }
+                let sp = unsafe { *tp.add(1) as usize };
+                tp = unsafe { tp.add(2) };
+                let sep = unsafe { *dp.add(sp) };
+                if sep == b',' {
+                    continue;
+                }
+                cur.tok_ptr = tp;
+                *closed = true;
+                if sep == b'}' {
+                    return Ok(false);
+                }
+                return Err(TokErr::Static {
+                    pos: sp as u32,
+                    kind: StaticTokErr::ExpectedCommaOrBrace,
+                });
+            }
+            tp = unsafe { skip_to_close_ptr(tp.add(1), te, dp) };
+        } else if tp < te {
+            let vp = unsafe { *tp as usize };
+            tp = unsafe { tp.add(1) };
+            let vb = unsafe { *dp.add(vp) };
+            if (vb | 0x20) == b'{' {
+                tp = unsafe { skip_to_close_ptr(tp, te, dp) };
+            } else if vb != b'"' && matches!(vb, b'}' | b']' | b',' | b':') {
+                cur.tok_ptr = tp;
+                *closed = true;
+                return Err(TokErr::Static {
+                    pos: vp as u32,
+                    kind: StaticTokErr::ExpectedValue,
+                });
+            }
+        }
+        if tp >= te {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Err(TokErr::Static {
+                pos: doc_len as u32,
+                kind: StaticTokErr::UntermObj,
+            });
+        }
+        let sp = unsafe { *tp as usize };
+        let sep = unsafe { *dp.add(sp) };
+        tp = unsafe { tp.add(1) };
+        if sep == b'}' {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Ok(false);
+        }
+        if sep != b',' {
+            cur.tok_ptr = tp;
+            *closed = true;
+            return Err(TokErr::Static {
+                pos: sp as u32,
+                kind: StaticTokErr::ExpectedCommaOrBrace,
+            });
+        }
+    }
+}
+
 impl<'c, 'a, 's> ObjectCursor<'c, 'a, 's> {
     /// Mark this cursor done without skipping remaining tokens on drop (useful on early exit).
     #[inline(always)]
     pub fn abandon(mut self) {
         self.closed = true;
+    }
+
+    /// Speculatively match the first object key+colon literal (e.g. `b"\"id\":"`) in 1 word compare.
+    ///
+    /// Leaves the cursor completely untouched and returns `None` on any mismatch.
+    #[inline(always)]
+    pub(crate) fn try_expect_first_key_colon(
+        &mut self,
+        quoted_colon: &[u8],
+    ) -> Option<TokenValue<'_, 'a, 's>> {
+        let n = quoted_colon.len();
+        if self.closed || self.expect_sep || n < 3 {
+            return None;
+        }
+        let (dp, tp, te) = (self.cur.doc_ptr, self.cur.tok_ptr, self.cur.tok_end);
+        if (te as usize).wrapping_sub(tp as usize) < 12 {
+            return None;
+        }
+        let kp = unsafe { *tp as usize };
+        let cp = unsafe { *tp.add(1) as usize };
+        if kp.wrapping_add(n - 1) != cp
+            || unsafe { !match_key_bytes_fast(dp.add(kp), quoted_colon) }
+        {
+            return None;
+        }
+        self.cur.tok_ptr = unsafe { tp.add(2) };
+        self.expect_sep = true;
+        Some(TokenValue {
+            cur: Some(self.cur),
+        })
+    }
+
+    /// Speculatively match `,` followed by `quoted_colon` (e.g. `b"\"name\":"`) in 1 word compare.
+    ///
+    /// Leaves the cursor completely untouched and returns `None` on any mismatch.
+    #[inline(always)]
+    pub(crate) fn try_expect_next_key_colon(
+        &mut self,
+        quoted_colon: &[u8],
+    ) -> Option<TokenValue<'_, 'a, 's>> {
+        let n = quoted_colon.len();
+        if self.closed || !self.expect_sep || n < 3 {
+            return None;
+        }
+        let (dp, tp, te) = (self.cur.doc_ptr, self.cur.tok_ptr, self.cur.tok_end);
+        if (te as usize).wrapping_sub(tp as usize) < 16 {
+            return None;
+        }
+        let sp = unsafe { *tp as usize };
+        if unsafe { *dp.add(sp) } != b',' {
+            return None;
+        }
+        let kp = unsafe { *tp.add(1) as usize };
+        let cp = unsafe { *tp.add(2) as usize };
+        if kp.wrapping_add(n - 1) != cp
+            || unsafe { !match_key_bytes_fast(dp.add(kp), quoted_colon) }
+        {
+            return None;
+        }
+        self.cur.tok_ptr = unsafe { tp.add(3) };
+        Some(TokenValue {
+            cur: Some(self.cur),
+        })
+    }
+
+    /// Speculatively consume the closing `}` of this object if positioned right after a field (or empty `{}`).
+    #[inline(always)]
+    pub(crate) fn try_expect_close(&mut self) -> bool {
+        if self.closed {
+            return true;
+        }
+        if !self.expect_sep {
+            return false;
+        }
+        let (dp, tp, te) = (self.cur.doc_ptr, self.cur.tok_ptr, self.cur.tok_end);
+        if (te as usize).wrapping_sub(tp as usize) < 4 {
+            return false;
+        }
+        let sp = unsafe { *tp as usize };
+        if unsafe { *dp.add(sp) } == b'}' {
+            self.cur.tok_ptr = unsafe { tp.add(1) };
+            self.closed = true;
+            self.expect_sep = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Scan forward from the current position for `key`, returning its unread [`TokenValue`].
@@ -980,157 +1552,135 @@ impl<'c, 'a, 's> ObjectCursor<'c, 'a, 's> {
         if self.closed {
             return Ok(None);
         }
-        let cur = &mut *self.cur;
-        let (dp, te, doc_len) = (cur.doc_ptr, cur.tok_end, cur.doc_len);
-        let mut tp = cur.tok_ptr;
-        if self.expect_sep {
-            if tp >= te {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, doc_len, "Unterminated object"));
-            }
-            let sp = unsafe { *tp as usize };
-            let sep = unsafe { *dp.add(sp) };
-            tp = unsafe { tp.add(1) };
-            if sep == b',' {
-                self.expect_sep = false;
-            } else if sep == b'}' {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Ok(None);
-            } else {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, sp, "Expected ',' or '}'"));
-            }
-        }
         let target = key.as_bytes();
         let tlen = target.len();
-        let target_clean = !target.iter().any(|&c| c == b'\\' || c < 0x20);
-        loop {
-            if tp >= te {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, doc_len, "Unterminated object"));
-            }
-            let kp = unsafe { *tp as usize };
-            if unsafe { *dp.add(kp) } != b'"' {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, kp, "Expected '\"'"));
-            }
-            tp = unsafe { tp.add(1) };
-            if tp >= te {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, doc_len, "Unterminated object"));
-            }
-            let colon_pos = unsafe { *tp as usize };
-            if unsafe { *dp.add(colon_pos) } != b':' {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, colon_pos, "Expected ',' or '}'"));
-            }
-            tp = unsafe { tp.add(1) };
-            let matched = if target_clean
-                && colon_pos.saturating_sub(kp + 1) > tlen
-                && unsafe { *dp.add(kp + 1 + tlen) == b'"' }
-                && unsafe { core::slice::from_raw_parts(dp.add(kp + 1), tlen) == target }
-            {
-                if cur.has_ctrl_error
-                    && let Some(rel) =
-                        find_ctrl_swar(unsafe { core::slice::from_raw_parts(dp.add(kp + 1), tlen) })
-                {
-                    cur.tok_ptr = tp;
-                    self.closed = true;
-                    return Err(error_at_static(
-                        cur.doc,
-                        kp + 1 + rel,
-                        "Unescaped control character in string",
-                    ));
-                }
-                true
-            } else if target_clean {
-                if cur.has_backslash
-                    && colon_pos.saturating_sub(kp + 1) > tlen + 1
-                    && span_may_have_backslash(cur.bs_block_bits, kp + 1, colon_pos)
-                    && unsafe { ptr_has_backslash(dp.add(kp + 1), dp.add(colon_pos)) }
-                {
-                    match_escaped_token_key(cur, kp, colon_pos, target).inspect_err(|_| {
+        let target_clean = is_clean_target(target);
+        if target_clean && !self.cur.has_ctrl_error {
+            let cur = &mut *self.cur;
+            let (dp, te) = (cur.doc_ptr, cur.tok_end);
+            let mut tp = cur.tok_ptr;
+            let mut sep_ok = true;
+            if self.expect_sep {
+                if tp < te {
+                    let sep = unsafe { *dp.add(*tp as usize) };
+                    if sep == b',' {
+                        tp = unsafe { tp.add(1) };
                         cur.tok_ptr = tp;
+                        self.expect_sep = false;
+                    } else if sep == b'}' {
+                        cur.tok_ptr = unsafe { tp.add(1) };
                         self.closed = true;
-                    })?
+                        return Ok(None);
+                    } else {
+                        sep_ok = false;
+                    }
                 } else {
-                    false
+                    sep_ok = false;
                 }
-            } else {
-                match_key_slow_token(cur, kp, colon_pos, target, target_clean).inspect_err(
-                    |_| {
+            }
+            if sep_ok {
+                let mut steps = 0usize;
+                while steps < 4 && (te as usize).wrapping_sub(tp as usize) >= 16 {
+                    let kp = unsafe { *tp as usize };
+                    let colon_pos = unsafe { *tp.add(1) as usize };
+                    if unsafe { *dp.add(kp) != b'"' || *dp.add(colon_pos) != b':' } {
+                        break;
+                    }
+                    if colon_pos.saturating_sub(kp + 2) >= tlen
+                        && unsafe { match_quoted_key_fast(dp.add(kp), target) }
+                    {
+                        cur.tok_ptr = unsafe { tp.add(2) };
+                        self.expect_sep = true;
+                        return Ok(Some(TokenValue {
+                            cur: Some(self.cur),
+                        }));
+                    }
+                    if cur.has_backslash && colon_pos.saturating_sub(kp + 2) > tlen && {
+                        let fc = unsafe { *dp.add(kp + 1) };
+                        fc == b'\\' || (tlen > 0 && fc == target[0])
+                    } {
+                        break;
+                    }
+                    let vp = unsafe { *tp.add(2) as usize };
+                    let vb = unsafe { *dp.add(vp) };
+                    if (vb | 0x20) == b'{'
+                        || (vb != b'"' && matches!(vb, b'}' | b']' | b',' | b':'))
+                    {
+                        break;
+                    }
+                    let sp = unsafe { *tp.add(3) as usize };
+                    let sep = unsafe { *dp.add(sp) };
+                    let next_tp = unsafe { tp.add(4) };
+                    if sep == b',' {
+                        tp = next_tp;
                         cur.tok_ptr = tp;
+                        steps += 1;
+                    } else if sep == b'}' {
+                        cur.tok_ptr = next_tp;
                         self.closed = true;
-                    },
-                )?
-            };
-            if matched {
-                cur.tok_ptr = tp;
-                self.expect_sep = true;
-                return Ok(Some(TokenValue {
-                    cur: Some(self.cur),
-                }));
-            }
-            if tp < te {
-                let vp = unsafe { *tp as usize };
-                tp = unsafe { tp.add(1) };
-                let vb = unsafe { *dp.add(vp) };
-                if (vb | 0x20) == b'{' {
-                    tp = unsafe { skip_to_close_ptr(tp, te, dp) };
-                } else if vb != b'"' && matches!(vb, b'}' | b']' | b',' | b':') {
-                    cur.tok_ptr = tp;
-                    self.closed = true;
-                    return Err(error_at_static(cur.doc, vp, "Expected value"));
+                        return Ok(None);
+                    } else {
+                        break;
+                    }
                 }
             }
-            if tp >= te {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, doc_len, "Unterminated object"));
+        }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        let seek_res = if self.cur.in_bmi {
+            // SAFETY: `self.cur.in_bmi` is only set after runtime `detect::bmi2_popcnt()`.
+            unsafe {
+                seek_field_core_bmi(
+                    self.cur,
+                    &mut self.closed,
+                    &mut self.expect_sep,
+                    target,
+                    target_clean,
+                )
             }
-            let sp = unsafe { *tp as usize };
-            let sep = unsafe { *dp.add(sp) };
-            tp = unsafe { tp.add(1) };
-            if sep == b'}' {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Ok(None);
-            }
-            if sep != b',' {
-                cur.tok_ptr = tp;
-                self.closed = true;
-                return Err(error_at_static(cur.doc, sp, "Expected ',' or '}'"));
-            }
+        } else {
+            seek_field_core(
+                self.cur,
+                &mut self.closed,
+                &mut self.expect_sep,
+                target,
+                target_clean,
+            )
+        };
+        #[cfg(not(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )))]
+        let seek_res = seek_field_core(
+            self.cur,
+            &mut self.closed,
+            &mut self.expect_sep,
+            target,
+            target_clean,
+        );
+        match seek_res {
+            Ok(true) => Ok(Some(TokenValue {
+                cur: Some(self.cur),
+            })),
+            Ok(false) => Ok(None),
+            Err(e) => Err(tok_err_to_parse(self.cur, e, target, target_clean)),
         }
     }
 
     /// Scan forward for required field `key`, returning `"Field not found"` if missing.
     #[inline(always)]
     pub fn find_field(&mut self, key: &str) -> Result<TokenValue<'_, 'a, 's>, JsonParseError> {
-        let (start_tp, start_te, doc, doc_len) = (
-            self.cur.tok_ptr,
-            self.cur.tok_end,
+        let (doc, doc_len, start_tp, start_te) = (
             self.cur.doc,
             self.cur.doc_len,
+            self.cur.tok_ptr,
+            self.cur.tok_end,
         );
-        // SAFETY: `self.try_find_field` ends its mutable borrow before the `Err` branch.
         match self.try_find_field(key)? {
             Some(v) => Ok(v),
-            None => {
-                let fallback_pos = if start_tp < start_te {
-                    unsafe { *start_tp as usize }
-                } else {
-                    doc_len
-                };
-                Err(error_at_static(doc, fallback_pos, "Field not found"))
-            }
+            None => Err(cold_field_not_found(doc, doc_len, start_tp, start_te)),
         }
     }
 
@@ -1483,7 +2033,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
         if self.expect_sep {
             if cur.tok_ptr >= te {
                 self.closed = true;
-                return Err(error_at_static(cur.doc, doc_len, "Unterminated array"));
+                return Err(cold_err_static(cur.doc, doc_len, "Unterminated array"));
             }
             let sp = unsafe { *cur.tok_ptr as usize };
             let sep = unsafe { *dp.add(sp) };
@@ -1494,11 +2044,11 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
             }
             if sep != b',' {
                 self.closed = true;
-                return Err(error_at_static(cur.doc, sp, "Expected ',' or ']'"));
+                return Err(cold_err_static(cur.doc, sp, "Expected ',' or ']'"));
             }
         } else if cur.tok_ptr >= te {
             self.closed = true;
-            return Err(error_at_static(cur.doc, doc_len, "Unterminated array"));
+            return Err(cold_err_static(cur.doc, doc_len, "Unterminated array"));
         }
         self.expect_sep = true;
         Ok(true)
@@ -1557,7 +2107,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
         let pos = unsafe { *cur.tok_ptr as usize };
         if unsafe { *cur.doc_ptr.add(pos) } != b'{' {
             self.closed = true;
-            return Err(error_at_static(cur.doc, pos, "Expected object"));
+            return Err(cold_err_static(cur.doc, pos, "Expected object"));
         }
         cur.tok_ptr = unsafe { cur.tok_ptr.add(1) };
         let empty =
@@ -1582,7 +2132,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
         let pos = unsafe { *cur.tok_ptr as usize };
         if unsafe { *cur.doc_ptr.add(pos) } != b'[' {
             self.closed = true;
-            return Err(error_at_static(cur.doc, pos, "Expected array"));
+            return Err(cold_err_static(cur.doc, pos, "Expected array"));
         }
         cur.tok_ptr = unsafe { cur.tok_ptr.add(1) };
         let empty =
@@ -1612,15 +2162,11 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
             let end_bound = unsafe { *cur.tok_ptr as usize };
             return cur.parse_f64_at(pos, end_bound).map(Some).map_err(|e| {
                 self.closed = true;
-                error_at_static(cur.doc, pos, e)
+                cold_err_static(cur.doc, pos, e)
             });
         }
         self.closed = true;
-        Err(error_at(
-            cur.doc,
-            pos,
-            format!("Expected number, found '{}'", b as char),
-        ))
+        Err(cold_err_unexpected(cur.doc, pos, "number", b))
     }
 
     /// Parse the next element directly as `u64` without constructing a [`TokenValue`], or
@@ -1643,7 +2189,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
                 Ok(Some(v)) => return Ok(Some(v)),
                 Ok(None) => {
                     self.closed = true;
-                    return Err(error_at_static(cur.doc, pos, "Expected u64 integer"));
+                    return Err(cold_err_static(cur.doc, pos, "Expected u64 integer"));
                 }
                 Err(e) => {
                     self.closed = true;
@@ -1660,16 +2206,12 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
                     self.closed = false;
                     Ok(Some(v))
                 }
-                Ok(None) => Err(error_at_static(cur.doc, pos, "Expected u64 integer")),
+                Ok(None) => Err(cold_err_static(cur.doc, pos, "Expected u64 integer")),
                 Err(e) => Err(e),
             };
         }
         self.closed = true;
-        Err(error_at(
-            cur.doc,
-            pos,
-            format!("Expected u64 integer, found '{}'", b as char),
-        ))
+        Err(cold_err_unexpected(cur.doc, pos, "u64 integer", b))
     }
 
     /// Parse the next element directly as `i64` without constructing a [`TokenValue`], or
@@ -1692,7 +2234,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
                 Ok(Some(v)) => return Ok(Some(v)),
                 Ok(None) => {
                     self.closed = true;
-                    return Err(error_at_static(cur.doc, pos, "Expected i64 integer"));
+                    return Err(cold_err_static(cur.doc, pos, "Expected i64 integer"));
                 }
                 Err(e) => {
                     self.closed = true;
@@ -1710,7 +2252,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
                 Ok(Some(v)) => return Ok(Some(v)),
                 Ok(None) => {
                     self.closed = true;
-                    return Err(error_at_static(cur.doc, pos, "Expected i64 integer"));
+                    return Err(cold_err_static(cur.doc, pos, "Expected i64 integer"));
                 }
                 Err(e) => {
                     self.closed = true;
@@ -1719,11 +2261,7 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
             }
         }
         self.closed = true;
-        Err(error_at(
-            cur.doc,
-            pos,
-            format!("Expected i64 integer, found '{}'", b as char),
-        ))
+        Err(cold_err_unexpected(cur.doc, pos, "i64 integer", b))
     }
 
     #[cold]
@@ -1906,42 +2444,46 @@ impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
 }
 
 #[inline(always)]
-fn run_token_ndjson<'a, const BMI2: bool, const WIN_BYTES: usize, F>(
-    input: &'a str,
+pub(crate) fn run_token_ndjson<
+    'a,
+    const CHECK_UTF8: bool,
+    const BMI2: bool,
+    const WIN_BYTES: usize,
+    F,
+>(
+    bytes: &'a [u8],
     scratch: &mut ParserScratch,
     mut on_doc: F,
 ) -> Result<(), JsonParseError>
 where
     F: FnMut(TokenValue<'_, 'a, '_>) -> Result<bool, JsonParseError>,
 {
-    let (bytes, mut off) = (input.as_bytes(), 0usize);
-    while off < bytes.len() {
-        let approx_end = (off + WIN_BYTES).min(bytes.len());
-        let win_end = if approx_end < bytes.len() {
-            crate::byte_scan::memchr_newline(&bytes[approx_end..])
-                .map_or(bytes.len(), |nl| approx_end + nl + 1)
+    crate::tape::for_each_ndjson_window_bytes(bytes, WIN_BYTES, |win_bytes| {
+        crate::index_parser::check_doc_bytes(win_bytes)?;
+        if CHECK_UTF8 {
+            json_scan::scan_tokens_only_bytes_into(win_bytes, &mut scratch.index);
+            if scratch.index.end_in_string {
+                return Err(cold_err_static(win_bytes, 0, "Unterminated string"));
+            }
+            scratch.index.ensure_utf8_valid(win_bytes)?;
         } else {
-            bytes.len()
-        };
-        let window = unsafe { input.get_unchecked(off..win_end) };
-        off = win_end;
-        let win_bytes = check_doc_len(window)?;
-        json_scan::scan_tokens_only_into(win_bytes, &mut scratch.index);
-        if scratch.index.end_in_string {
-            return Err(error_at_static(win_bytes, 0, "Unterminated string"));
+            json_scan::scan_tokens_only_into(win_bytes, &mut scratch.index);
+            if scratch.index.end_in_string {
+                return Err(cold_err_static(win_bytes, 0, "Unterminated string"));
+            }
         }
         if scratch.index.tokens.is_empty() {
-            continue;
+            return Ok(true);
         }
         let mut od = TokenOndemand::from_index(win_bytes, &scratch.index, BMI2);
         while od.tok_ptr < od.tok_end {
             let keep_going = on_doc(TokenValue { cur: Some(&mut od) })?;
             if !keep_going {
-                return Ok(());
+                return Ok(false);
             }
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 /// Stream all NDJSON documents in `input` using batched Stage-1 token scanning (~16 KiB windows)
@@ -1954,23 +2496,52 @@ pub fn for_each_ndjson_token_batch<'a, F>(
 where
     F: FnMut(TokenValue<'_, 'a, '_>) -> Result<bool, JsonParseError>,
 {
-    const NDJSON_WIN: usize = 16 * 1024;
+    const NDJSON_WIN: usize = 32 * 1024;
     #[cfg(target_arch = "x86_64")]
     if crate::detect::bmi2_popcnt() {
         #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn bmi<'a, F>(
-            input: &'a str,
+            bytes: &'a [u8],
             scratch: &mut ParserScratch,
             on_doc: F,
         ) -> Result<(), JsonParseError>
         where
             F: FnMut(TokenValue<'_, 'a, '_>) -> Result<bool, JsonParseError>,
         {
-            run_token_ndjson::<true, NDJSON_WIN, F>(input, scratch, on_doc)
+            run_token_ndjson::<false, true, NDJSON_WIN, F>(bytes, scratch, on_doc)
         }
-        return unsafe { bmi(input, scratch, on_doc) };
+        return unsafe { bmi(input.as_bytes(), scratch, on_doc) };
     }
-    run_token_ndjson::<false, NDJSON_WIN, F>(input, scratch, on_doc)
+    run_token_ndjson::<false, false, NDJSON_WIN, F>(input.as_bytes(), scratch, on_doc)
+}
+
+/// Stream all NDJSON documents in raw UTF-8 `bytes` using batched Stage-1 token scanning with
+/// fused SIMD UTF-8 validation per ~32 KiB window, avoiding a whole-buffer UTF-8 pre-pass.
+pub fn for_each_ndjson_token_batch_bytes<'a, F>(
+    bytes: &'a [u8],
+    scratch: &mut ParserScratch,
+    on_doc: F,
+) -> Result<(), JsonParseError>
+where
+    F: FnMut(TokenValue<'_, 'a, '_>) -> Result<bool, JsonParseError>,
+{
+    const NDJSON_WIN: usize = 32 * 1024;
+    #[cfg(target_arch = "x86_64")]
+    if crate::detect::bmi2_popcnt() {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn bmi<'a, F>(
+            bytes: &'a [u8],
+            scratch: &mut ParserScratch,
+            on_doc: F,
+        ) -> Result<(), JsonParseError>
+        where
+            F: FnMut(TokenValue<'_, 'a, '_>) -> Result<bool, JsonParseError>,
+        {
+            run_token_ndjson::<true, true, NDJSON_WIN, F>(bytes, scratch, on_doc)
+        }
+        return unsafe { bmi(bytes, scratch, on_doc) };
+    }
+    run_token_ndjson::<true, false, NDJSON_WIN, F>(bytes, scratch, on_doc)
 }
 
 #[cold]
@@ -2478,5 +3049,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(out, ("alpha".into(), "beta\"esc".into(), Some(99)));
+    }
+
+    #[test]
+    fn token_ndjson_batch_bytes_multi_window_utf8_and_errors() {
+        let mut raw = Vec::new();
+        for i in 0..800u64 {
+            raw.extend_from_slice(
+                format!(
+                    r#"{{"id":{i},"note":"café 日本語😀_{i}","pad":"0123456789abcdef0123456789abcdef"}}"#
+                )
+                .as_bytes(),
+            );
+            raw.push(b'\n');
+            if i % 100 == 0 {
+                raw.extend_from_slice(b"\r\n  \n");
+            }
+        }
+        assert!(raw.len() > 48 * 1024);
+        let mut sc = ParserScratch::new();
+        let mut sum = 0u64;
+        let mut cnt = 0usize;
+        for_each_ndjson_token_batch_bytes(&raw, &mut sc, |doc| {
+            let mut obj = doc.object()?;
+            sum += obj.find_field("id")?.as_u64()?.unwrap();
+            cnt += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!((cnt, sum), (800, (0..800u64).sum()));
+
+        let mut early = 0usize;
+        for_each_ndjson_token_batch_bytes(&raw, &mut sc, |_| {
+            early += 1;
+            Ok(early < 5)
+        })
+        .unwrap();
+        assert_eq!(early, 5);
+
+        assert!(
+            for_each_ndjson_token_batch_bytes(b"{\"a\":1}\n   \x80\n", &mut sc, |_| Ok(true))
+                .is_err()
+        );
+        let mut bad = raw.clone();
+        bad.extend_from_slice(b"{\"id\":1,\"bad\":\"\xED\xA0\x80\"}\n");
+        assert!(for_each_ndjson_token_batch_bytes(&bad, &mut sc, |_| Ok(true)).is_err());
     }
 }

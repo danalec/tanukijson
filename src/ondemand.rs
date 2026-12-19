@@ -968,6 +968,21 @@ impl<'a> Ondemand<'a> {
         }
     }
     fn skip_validate(&mut self) -> Result<(), JsonParseError> {
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        if crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+            unsafe fn run_bmi(od: &mut Ondemand<'_>) -> Result<(), JsonParseError> {
+                od.skip_validate_core()
+            }
+            return unsafe { run_bmi(self) };
+        }
+        self.skip_validate_core()
+    }
+    #[inline(always)]
+    fn skip_validate_core(&mut self) -> Result<(), JsonParseError> {
         let mut stack = [false; MAX_DEPTH as usize];
         let mut sp = 0usize;
         loop {
@@ -1544,18 +1559,26 @@ impl<'c, 'a> LazyValue<'c, 'a> {
     }
 }
 #[inline(always)]
-fn run_lazy_window<'a, const BMI2: bool, F>(
-    window: &'a str,
+fn run_lazy_window_core<'a, const CHECK_UTF8: bool, const BMI2: bool, F>(
+    win_bytes: &'a [u8],
     scratch: &mut ParserScratch,
     on_doc: &mut F,
 ) -> Result<bool, JsonParseError>
 where
     F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>,
 {
-    let win_bytes = check_doc_len(window)?;
-    json_scan::scan_slim_bitmasks_into(win_bytes, &mut scratch.slim_bitmasks);
-    if scratch.slim_bitmasks.end_in_string {
-        return Err(error_at(win_bytes, 0, "Unterminated string"));
+    crate::index_parser::check_doc_bytes(win_bytes)?;
+    if CHECK_UTF8 {
+        json_scan::scan_slim_bitmasks_bytes_into(win_bytes, &mut scratch.slim_bitmasks);
+        if scratch.slim_bitmasks.end_in_string {
+            return Err(error_at(win_bytes, 0, "Unterminated string"));
+        }
+        let _ = scratch.slim_bitmasks.ensure_utf8_valid(win_bytes)?;
+    } else {
+        json_scan::scan_slim_bitmasks_into(win_bytes, &mut scratch.slim_bitmasks);
+        if scratch.slim_bitmasks.end_in_string {
+            return Err(error_at(win_bytes, 0, "Unterminated string"));
+        }
     }
     let mut od = LazyOndemand {
         doc: win_bytes,
@@ -1604,16 +1627,16 @@ where
     res
 }
 #[inline(always)]
-fn for_each_ndjson_lazy_batch_core<'a, const BMI2: bool, F>(
-    input: &'a str,
+fn for_each_ndjson_lazy_batch_core<'a, const CHECK_UTF8: bool, const BMI2: bool, F>(
+    bytes: &'a [u8],
     scratch: &mut ParserScratch,
     mut on_doc: F,
 ) -> Result<(), JsonParseError>
 where
     F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>,
 {
-    crate::tape::for_each_ndjson_window(input, 16 * 1024, |window| {
-        run_lazy_window::<BMI2, F>(window, scratch, &mut on_doc)
+    crate::tape::for_each_ndjson_window_bytes(bytes, 16 * 1024, |window| {
+        run_lazy_window_core::<CHECK_UTF8, BMI2, F>(window, scratch, &mut on_doc)
     })
 }
 /// Stream all NDJSON documents in `input` using batched Stage-1 [`SlimBitmasks`] scanning
@@ -1630,15 +1653,39 @@ where
     if crate::detect::bmi2_popcnt() {
         #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn bmi<'a, F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>>(
-            input: &'a str,
+            bytes: &'a [u8],
             scratch: &mut ParserScratch,
             on_doc: F,
         ) -> Result<(), JsonParseError> {
-            for_each_ndjson_lazy_batch_core::<true, F>(input, scratch, on_doc)
+            for_each_ndjson_lazy_batch_core::<false, true, F>(bytes, scratch, on_doc)
         }
-        return unsafe { bmi(input, scratch, on_doc) };
+        return unsafe { bmi(input.as_bytes(), scratch, on_doc) };
     }
-    for_each_ndjson_lazy_batch_core::<false, F>(input, scratch, on_doc)
+    for_each_ndjson_lazy_batch_core::<false, false, F>(input.as_bytes(), scratch, on_doc)
+}
+/// Stream all NDJSON documents in raw UTF-8 `bytes` using batched Stage-1 [`SlimBitmasks`]
+/// scanning with fused SIMD UTF-8 validation per ~16 KiB cache-resident window.
+pub fn for_each_ndjson_lazy_batch_bytes<'a, F>(
+    bytes: &'a [u8],
+    scratch: &mut ParserScratch,
+    on_doc: F,
+) -> Result<(), JsonParseError>
+where
+    F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>,
+{
+    #[cfg(target_arch = "x86_64")]
+    if crate::detect::bmi2_popcnt() {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn bmi<'a, F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>>(
+            bytes: &'a [u8],
+            scratch: &mut ParserScratch,
+            on_doc: F,
+        ) -> Result<(), JsonParseError> {
+            for_each_ndjson_lazy_batch_core::<true, true, F>(bytes, scratch, on_doc)
+        }
+        return unsafe { bmi(bytes, scratch, on_doc) };
+    }
+    for_each_ndjson_lazy_batch_core::<true, false, F>(bytes, scratch, on_doc)
 }
 /// Parallel NDJSON streaming via [`crate::pool::global_pool`] over newline-aligned chunks and [`LazyOndemand`].
 pub fn for_each_ndjson_lazy_batch_par<F>(input: &str, on_doc: F) -> Result<(), JsonParseError>
@@ -1677,16 +1724,16 @@ where
     if crate::detect::bmi2_popcnt() {
         #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn bmi<'a, F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>>(
-            input: &'a str,
+            bytes: &'a [u8],
             scratch: &mut ParserScratch,
             on_doc: &mut F,
         ) -> Result<(), JsonParseError> {
-            let _ = run_lazy_window::<true, F>(input, scratch, on_doc)?;
+            let _ = run_lazy_window_core::<false, true, F>(bytes, scratch, on_doc)?;
             Ok(())
         }
-        return unsafe { bmi(input, scratch, &mut on_doc) };
+        return unsafe { bmi(input.as_bytes(), scratch, &mut on_doc) };
     }
-    let _ = run_lazy_window::<false, F>(input, scratch, &mut on_doc)?;
+    let _ = run_lazy_window_core::<false, false, F>(input.as_bytes(), scratch, &mut on_doc)?;
     Ok(())
 }
 #[cfg(test)]

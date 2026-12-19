@@ -12,6 +12,7 @@ use core::hash::BuildHasher;
 use std::collections::hash_map::RandomState;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct Slot {
     hash: u32,
@@ -162,6 +163,8 @@ impl StringIndex {
             }
         }
     }
+    #[cold]
+    #[inline(never)]
     fn rehash(&mut self, cap: usize) {
         let old_cap = self.cap;
         let old_ctrl = core::mem::replace(&mut self.ctrl, vec![EMPTY_CTRL; cap + GROUP_WIDTH]);
@@ -376,8 +379,14 @@ unsafe fn hash_aes_x86(bytes: &[u8], seed_a: u64, seed_b: u64) -> u64 {
     }
 }
 /// Fast SIMD/AES/multiply-xor-fold hash of `bytes` using explicit `seeds`.
+///
+/// When `AES == true`, callers on x86/x86_64 must already execute inside a function with
+/// `#[target_feature(enable = "aes")]` so the AES-NI kernel inlines without per-call CPUID.
 #[inline(always)]
-pub(crate) fn hash_bytes_seeded(bytes: &[u8], (seed_a, seed_b): (u64, u64)) -> u64 {
+pub(crate) fn hash_bytes_seeded_mode<const AES: bool>(
+    bytes: &[u8],
+    (seed_a, seed_b): (u64, u64),
+) -> u64 {
     let n = bytes.len();
     if n <= 8 {
         let w = if n == 8 {
@@ -403,7 +412,7 @@ pub(crate) fn hash_bytes_seeded(bytes: &[u8], (seed_a, seed_b): (u64, u64)) -> u
         any(target_arch = "x86_64", target_arch = "x86"),
         target_feature = "sse2"
     ))]
-    if crate::detect::aes() {
+    if AES {
         return unsafe { hash_aes_x86(bytes, seed_a, seed_b) };
     }
     let (mut hash, mut p, mut rem) = (seed_a ^ (n as u64).wrapping_mul(seed_b), bytes.as_ptr(), n);
@@ -420,6 +429,18 @@ pub(crate) fn hash_bytes_seeded(bytes: &[u8], (seed_a, seed_b): (u64, u64)) -> u
         );
     }
     finish(hash, seed_a, seed_b)
+}
+/// Fast SIMD/AES/multiply-xor-fold hash of `bytes` using explicit `seeds`.
+#[inline(always)]
+pub(crate) fn hash_bytes_seeded(bytes: &[u8], seeds: (u64, u64)) -> u64 {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if bytes.len() > 16 && crate::detect::aes() {
+        return hash_bytes_seeded_mode::<true>(bytes, seeds);
+    }
+    hash_bytes_seeded_mode::<false>(bytes, seeds)
 }
 /// Fast 128-bit multiply-xor-fold hash of `bytes` using process-wide seeds.
 #[inline]

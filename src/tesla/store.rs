@@ -556,7 +556,7 @@ impl PackBuilder {
         while let Some(line) = next_line(&mut rem) {
             let line_idx = spans.len() as u32;
             let off = (line.as_ptr() as usize) - base_ptr;
-            spans.push((off, line.len()));
+            crate::bpath_prim::fast_push(&mut spans, (off, line.len()));
             let key = route_key(line);
             let b = if let Some(map) = &mut overflow {
                 *map.entry(key).or_insert_with(|| {
@@ -624,8 +624,8 @@ impl PackBuilder {
                     self.flush_clustered(&mut buf, &mut ranges, false);
                     bstart = buf.len();
                 }
-                buf.extend_from_slice(line);
-                buf.push(b'\n');
+                crate::bpath_prim::fast_extend_bytes(&mut buf, line);
+                crate::bpath_prim::fast_push(&mut buf, b'\n');
             }
             if buf.len() > bstart {
                 ranges.push((bstart, buf.len()));
@@ -978,17 +978,31 @@ impl PackStore {
     }
 
     fn verify_referenced_packs(&self, units: &[super::pack::Unit]) -> Result<(), PackError> {
-        let mut checked = std::vec![false; self.manifest.packs.len()];
+        let n_packs = self.manifest.packs.len();
+        let mut checked_bits: u64 = 0;
+        let mut checked_vec = if n_packs > 64 {
+            std::vec![false; n_packs]
+        } else {
+            Vec::new()
+        };
         let mut scratch = Vec::new();
         for u in units {
             let p_idx = u.pack as usize;
-            if p_idx >= self.manifest.packs.len() {
+            if p_idx >= n_packs {
                 return Err(PackError::new("invalid pack index in plan"));
             }
-            if checked[p_idx] {
-                continue;
+            if n_packs <= 64 {
+                let bit = 1u64 << p_idx;
+                if (checked_bits & bit) != 0 {
+                    continue;
+                }
+                checked_bits |= bit;
+            } else {
+                if checked_vec[p_idx] {
+                    continue;
+                }
+                checked_vec[p_idx] = true;
             }
-            checked[p_idx] = true;
             let rec = &self.manifest.packs[p_idx];
             match self.backend.as_ref() {
                 PackBackend::InMemory(packs) => {
@@ -1029,6 +1043,38 @@ impl PackStore {
     }
 
     fn execute_plan<T, F: FnMut(&[u8], bool, &DocMeta, &mut Option<ParserScratch>, &mut Vec<T>)>(
+        &self,
+        query_sigs: &[JsonSig512],
+        conj: bool,
+        process_doc: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        if crate::detect::avx2() && crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+            unsafe fn run_avx2<
+                T,
+                F: FnMut(&[u8], bool, &DocMeta, &mut Option<ParserScratch>, &mut Vec<T>),
+            >(
+                store: &PackStore,
+                query_sigs: &[JsonSig512],
+                conj: bool,
+                process_doc: F,
+            ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+                store.execute_plan_core(query_sigs, conj, process_doc)
+            }
+            return unsafe { run_avx2(self, query_sigs, conj, process_doc) };
+        }
+        self.execute_plan_core(query_sigs, conj, process_doc)
+    }
+
+    #[inline(always)]
+    fn execute_plan_core<
+        T,
+        F: FnMut(&[u8], bool, &DocMeta, &mut Option<ParserScratch>, &mut Vec<T>),
+    >(
         &self,
         query_sigs: &[JsonSig512],
         conj: bool,

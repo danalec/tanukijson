@@ -4,6 +4,39 @@ All notable changes to `tanukijson` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-19
+
+### Breaking Changes
+
+- **100% Zero Third-Party Crates across all feature combinations (`--no-default-features`, `default`, `--all-features`)**: Removed the optional `serde` feature, `tanukijson::serde` module (`src/serde_bridge.rs`), and `SerdeError`, eliminating all 7 external third-party packages (`serde`, `serde_core`, `serde_derive`, `syn`, `quote`, `proc-macro2`, `unicode-ident`) from `Cargo.toml` and `Cargo.lock`. Replaced with the built-in zero-dependency `tanukijson::codec` module and `derive_json!` macro.
+- **Default features include `graph-simd` (`bpath-simd v0.2.1`)**: `default = ["std", "dom", "query", "tesla", "venturi", "graph-simd"]` ships the auto-detecting SIMD graph engine out of the box while remaining 100% first-party (`tanukijson` + `bpath-simd`). Disable default features (`default-features = false`) for the 0-crate `#![no_std] + alloc` core, or use `--no-default-features --features graph` for portable AVX2-free `bpath v0.2.1`.
+
+### Added
+
+- **Built-in Ultra-Fast Zero-Dependency Typed Codec (`tanukijson::codec` + `derive_json!`, `src/codec.rs`, `examples/codec_bench.rs`)**:
+  - Always available in both `#![no_std] + alloc` and `std` with zero external crates and zero proc-macros (`macro_rules!`).
+  - Core traits and types: `JsonSerialize`, `JsonDeserialize<'de>`, `JsonMapKey<'de>`, `JsonMapKeyEncode`, `MapKeyStr`, `CodecWriter<'a, const PRETTY: bool>`, `CodecReader`, `CodecError`, `IgnoredAny`, and `RawJson<'a>`, with built-in implementations for all primitives (`u8..=u128`, `i8..=i128`, `usize`/`isize`, `f32`/`f64`, `bool`, `char`, `()`), zero-copy `&'de str`, `Cow<'de, str>`, `String`, `Option<T>`, `Box<T>`, `Rc<T>`, `Arc<T>`, `[T; N]`, `&[T]`, `Vec<T>`, tuples up to 12 elements, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet`, `RawValue`, and `Number`.
+  - Single-document, JSONC, streaming, and multi-core `WorkerPool` NDJSON APIs: `from_str`, `from_slice` (fused Stage-1 Keiser-Lemire SIMD UTF-8), `from_jsonc_str`, `from_jsonc_slice`, `to_string`, `to_string_pretty`, `to_vec`, `to_vec_into`, `to_vec_pretty`, `to_vec_pretty_into`, `to_writer`, `to_writer_pretty`, `for_each_ndjson`, `for_each_ndjson_str`, `decode_ndjson`, `decode_ndjson_par`, `encode_ndjson`, `encode_ndjson_into`, and `encode_ndjson_par`.
+- **`bpath-simd v0.2.1` / `bpath v0.2.1` Graph Engine Upgrade (`src/graph.rs`, `examples/graph_bench.rs`)**:
+  - Includes the upstream `v0.2.1` `Workspace` / `CompactWorkspace` `next_gen` stamp-reset fix for safe TLS workspace reuse across growing graphs without re-allocation.
+  - Single-pass UTF-8 `&[u8]` graph builders (`from_ndjson_edges_bytes`, `from_ndjson_u32_edges_bytes`, `from_geojson_linestrings_bytes`), zero-alloc SoA `voronoi_into` / `voronoi_partitions` / `sssp_into` / `nearest_seed` / `multi_target_costs`, and GeoJSON spatial lookup (`node_at_coord`, `shortest_path_coords`).
+  - Bidirectional CSR & Landmarks (`BiCsrGraph`, `shortest_path_bidirectional`, `Landmarks`, `build_landmarks`, `shortest_path_alt`, `shortest_path_bidirectional_alt` in **`0.035 ms/query`**).
+  - 8 B/arc `f32` `CompactGraph` (`-46.9%` graph RAM vs `f64` CSR: `shortest_path_compact`, `driving_distance_compact`, `voronoi_compact`, `sssp_compact`, `sssp_compact_into`).
+  - Automatic provably admissible GeoJSON A\* (`shortest_path_geo_astar`, `shortest_path_coords_astar`, `shortest_path_astar`), edge-expanded turn penalties (`TurnRule`, `TurnTable`, `shortest_path_with_turns`), and FIFO piece-wise linear time-dependent routing (`PiecewiseLinearProfile`, `shortest_path_time_dependent`, `solve_time_dependent_into`).
+- **Adaptive Tesla-Venturi-JSONC Router & Rule 0 `AutoFormat` (`src/venturi/adaptive.rs`, `src/jsonc.rs`)**:
+  - `AdaptiveQuery`, `AdaptiveStats`, and `EngineRoute` combining Rule 0 `AutoFormat` JSON/JSONC auto-detection (`has_leading_jsonc`, `is_jsonc_candidate`, `parse_tape_auto_in_place`, `parse_flat_auto`, `parse_flat_auto_bytes_into`, `parse_auto`, `parse_auto_bytes`), topology routing (`StreamVault` for root arrays / pretty-printed JSON), and 64-line L1 pilot selectivity calibration between `TeslaDiode` and `VenturiLaminar`.
+  - Single-pass UTF-8 `&[u8]` streaming & projection entry points (`project_ndjson_bytes`, `project_ndjson_par_bytes`, `project_ndjson_with_config_bytes`, `for_each_ndjson_tape_batch_bytes`, `for_each_ndjson_lazy_batch_bytes`, `for_each_ndjson_token_batch_bytes`).
+- **CI Zero-Third-Party-Crate Guard (`.github/workflows/ci.yml`)**: automated check enforcing that only first-party packages (`tanukijson`, `tanuki_ref`, `bpath`, `bpath-simd`) exist in `Cargo.toml` and all `Cargo.lock` files.
+
+### Performance
+
+- **Speculative 1-instruction struct key matching & compile-time pre-quoted headers (`codec`, `token_ondemand`, `serialize`)**: on bare-metal `CachyOS` (`AMD Ryzen 7 255`, AVX-512, `threads=10`), `codec_bench` reaches **`37.2 ns/doc` (`4.44 GB/s`)** single-struct encode, **`90.3 ns/doc` (`1.83 GB/s`)** zero-copy decode, **`4.86 ms` (`6.18 GB/s`, `41.2 M rows/s`)** `decode_ndjson_par`, and **`4.52 ms` (`6.64 GB/s`, `44.3 M rows/s`)** `encode_ndjson_par`.
+- **Codebase-wide `bpath-rs v0.2.0` microarchitectural replications**:
+  - `bpath_prim`: `fast_push`, `vec_reserve_cold`, `fast_extend_bytes`, stack `SmallBuf<T, N>`, and `f32`/`f64` radix-order bijections.
+  - `dtoa`, `serialize`, `writer`: 2-way software-pipelined `write_f64_pair_ptr`, batched raw-pointer numeric array loops, `< 16 B` SWAR bypass avoiding per-key `vzeroupper`, and single whole-pass `#[target_feature]` regions (`Compact Serialize` 14-corpus geomean **`3.30 GB/s`** vs `simdjson` `1.93 GB/s` = **`1.71x`**).
+  - `jsonc`, `intern`, `value`, `tape`, `index_parser`, `token_ondemand`, `ondemand`, `query`, `pool`: whole-pass `avx2,bmi1,bmi2,lzcnt,popcnt` `strip_jsonc_avx2`, 8-byte aligned `Slot` + whole-pass `aes,bmi2` DOM construction, reusable TLS scratch & lazy `string_buf`, `SmallBuf<PathSelector, 4>`, and 64-byte `CachePaddedCell` per-worker state in `WorkerPool` (`Stage 1` `&[u8]` **`14.25 GB/s`** vs `simdjson` `13.51 GB/s`, `top_tweet` **`9.56 GB/s`**, `partial_tweets` **`9.18 GB/s`**, `at_pointer` `twitter` **`12.17` / `13.18 GB/s`**).
+  - `venturi` & `tesla` & `graph`: in-place 2-way branchless `filter_active` in `tesla::ngram` (zero second `Vec` allocation), fused UTF-8 `ColumnBatchStreamIter`, `SmallBuf<DictL1Slot, 8>`, pre-counted BMI2 `collect_64_simd`, dual-accumulator AVX2 masked sums, stack 256-bit `DictStr` bitsets, and `#[cold]` stripe promotion paths (`VenturiStore` ingest **`10.80 ms` / `3.62 GB/s`**, Tier 2 selective **`2,612.43 GB/s`**, `Tesla Streaming 10T` **`72.52 GB/s`**, `NibblePrefilter` **`37.86 GB/s`**, `CsrGraph` ingest **`4.70 ms` / `579.04 MB/s`**, `Bi-ALT` **`0.035 ms/query`**).
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

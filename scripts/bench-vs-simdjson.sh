@@ -151,6 +151,8 @@ fi
 run_logged() {
   local title="$1"
   local exe="$2"
+  # Wake KVM guest/host vCPUs out of idle P-states before Suite 1 begins.
+  awk 'BEGIN{s=0; for(i=0;i<15000000;i++) s+=i}' >/dev/null 2>&1 || true
   echo "=== $title ===" | tee -a "$OUT_FILE"
   "$exe" "${BENCH_ARGS[@]}" 2>&1 | tee -a "$OUT_FILE"
   echo "" | tee -a "$OUT_FILE"

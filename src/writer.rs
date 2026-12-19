@@ -124,7 +124,7 @@ impl WriterState {
             if self.indent_step > 0 {
                 push_nl_indent_vec(out, !self.first, self.depth * (self.indent_step as usize));
             } else if !self.first {
-                out.push(b',');
+                crate::bpath_prim::fast_push(out, b',');
             }
         }
         self.first = false;
@@ -133,7 +133,7 @@ impl WriterState {
     #[inline(always)]
     fn begin_container(&mut self, out: &mut Vec<u8>, open: u8, is_object: bool) {
         self.before_value(out);
-        out.push(open);
+        crate::bpath_prim::fast_push(out, open);
         self.push_kind(is_object);
         self.first = true;
     }
@@ -157,7 +157,7 @@ impl WriterState {
         if !self.first && self.indent_step > 0 {
             push_nl_indent_vec(out, false, next_depth * (self.indent_step as usize));
         }
-        out.push(close);
+        crate::bpath_prim::fast_push(out, close);
         self.depth = next_depth;
         self.first = false;
         self.after_key = false;
@@ -178,7 +178,7 @@ impl WriterState {
             push_quoted_vec::<true>(out, self.escape_mode, k, true);
         } else {
             if !self.first {
-                out.push(b',');
+                crate::bpath_prim::fast_push(out, b',');
             }
             push_quoted_vec::<true>(out, self.escape_mode, k, false);
         }
@@ -336,7 +336,7 @@ impl<'a> JsonWriter<'a> {
             !self.state.after_key,
             "JsonWriter::finish_line() cannot follow an unmatched key()"
         );
-        self.out.push(b'\n');
+        crate::bpath_prim::fast_push(self.out, b'\n');
         self.state.first = true;
         self.state.after_key = false;
         self
@@ -419,7 +419,7 @@ impl<'a> JsonWriter<'a> {
     #[inline]
     pub fn value_null(&mut self) -> &mut Self {
         self.state.before_value(self.out);
-        self.out.extend_from_slice(b"null");
+        crate::bpath_prim::fast_extend_bytes(self.out, b"null");
         self
     }
 
@@ -427,8 +427,7 @@ impl<'a> JsonWriter<'a> {
     #[inline]
     pub fn value_bool(&mut self, v: bool) -> &mut Self {
         self.state.before_value(self.out);
-        self.out
-            .extend_from_slice(if v { b"true" } else { b"false" });
+        crate::bpath_prim::fast_extend_bytes(self.out, if v { b"true" } else { b"false" });
         self
     }
 
@@ -716,7 +715,7 @@ impl<W: std::io::Write> JsonIoWriter<W> {
     #[inline]
     pub fn value_null(&mut self) -> std::io::Result<()> {
         self.state.before_value(&mut self.buf);
-        self.buf.extend_from_slice(b"null");
+        crate::bpath_prim::fast_extend_bytes(&mut self.buf, b"null");
         self.maybe_flush()
     }
 
@@ -724,8 +723,7 @@ impl<W: std::io::Write> JsonIoWriter<W> {
     #[inline]
     pub fn value_bool(&mut self, v: bool) -> std::io::Result<()> {
         self.state.before_value(&mut self.buf);
-        self.buf
-            .extend_from_slice(if v { b"true" } else { b"false" });
+        crate::bpath_prim::fast_extend_bytes(&mut self.buf, if v { b"true" } else { b"false" });
         self.maybe_flush()
     }
 

@@ -1,15 +1,284 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero-dependency primitives distilled from `bpath` / `bpath-simd`:
+//! Zero-dependency primitives distilled from `bpath` / `bpath-simd` v0.2:
 //!
 //! - [`GenStamp`]: $O(1)$-reset generation-stamped SoA array (`sparse_gen_equiv`, zero `O(n)` clears)
-//! - [`f64_to_ord64`] / [`ord64_to_f64`]: branchless signed IEEE-754 total-order bijection (`ieeeOrd_strictMono`)
-//! - [`Heap4`]: SoA 4-ary min-heap with 1-load AVX-512/AVX2/SSE2/NEON/SWAR 4-child tournament
+//! - [`GenPosTable`]: generation-stamped 64-bit SWAR `(epoch_u32 << 32) | pos_u32` dedup table
+//! - [`fast_push`] / [`fast_extend_bytes`] / [`vec_reserve_cold`]: `#[cold]`-outlined slow-path vector growth
+//! - [`SmallBuf`]: zero-allocation stack-resident small buffer (`LmVec` pattern) with heap spill
+//! - [`f64_to_ord64`] / [`ord64_to_f64`] / [`pos_f64_to_ord64`] / [`f32_to_ord32`]: branchless IEEE-754 total-order bijections
+//! - [`Heap4`]: SoA 4-ary min-heap with branchless 4-child tournament
 //! - [`SwarBucketArena`]: `Dial2`-style flat 64-bit SWAR `(next_u32 << 32) | payload_u32` bucket chains
 //! - [`coalesce_extents_dag`]: exact $O(m)$ Monge shortest-path DAG coalescer for I/O extents
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+
+/// Cold outlined grow helper for [`fast_push`].
+#[cold]
+#[inline(never)]
+fn push_grow<T>(v: &mut Vec<T>, item: T) {
+    v.reserve(v.len().max(16));
+    v.push(item);
+}
+
+/// Fast-path `Vec::push` with `#[cold] #[inline(never)]` slow growth (`bpath-rs v0.2` pattern),
+/// keeping hot inner loops free of allocator/realloc prologue clutter.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn fast_push<T>(v: &mut Vec<T>, item: T) {
+    let len = v.len();
+    if len < v.capacity() {
+        // SAFETY: `len < v.capacity()`, so `as_mut_ptr().add(len)` is valid for writes.
+        unsafe {
+            v.as_mut_ptr().add(len).write(item);
+            v.set_len(len + 1);
+        }
+    } else {
+        push_grow(v, item);
+    }
+}
+
+/// Cold outlined `Vec::reserve` helper so hot `#[inline(always)]` functions never inline
+/// capacity growth / panic paths.
+#[cold]
+#[inline(never)]
+#[allow(dead_code)]
+pub(crate) fn vec_reserve_cold<T>(v: &mut Vec<T>, additional: usize) {
+    v.reserve(additional);
+}
+
+/// Cold outlined grow+extend helper for [`fast_extend_bytes`].
+#[cold]
+#[inline(never)]
+fn extend_bytes_grow(v: &mut Vec<u8>, src: &[u8]) {
+    v.reserve(src.len().max(v.len().min(4096)));
+    v.extend_from_slice(src);
+}
+
+/// Fast-path `Vec<u8>::extend_from_slice` with `#[cold]`-outlined slow growth.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn fast_extend_bytes(v: &mut Vec<u8>, src: &[u8]) {
+    let len = v.len();
+    let n = src.len();
+    if v.capacity() - len >= n {
+        // SAFETY: `v.capacity() - len >= n`, non-overlapping because `v` is `&mut` and `src` is `&`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), v.as_mut_ptr().add(len), n);
+            v.set_len(len + n);
+        }
+    } else {
+        extend_bytes_grow(v, src);
+    }
+}
+
+/// Zero-allocation stack-resident small buffer with automatic heap spill (`bpath-rs v0.2` `LmVec`
+/// pattern) for short per-query/per-batch slices (`<= N` elements).
+#[allow(dead_code)]
+pub(crate) enum SmallBuf<T, const N: usize> {
+    Stack {
+        buf: [MaybeUninit<T>; N],
+        len: usize,
+    },
+    Heap(Vec<T>),
+}
+
+#[allow(dead_code)]
+impl<T, const N: usize> SmallBuf<T, N> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self::Stack {
+            buf: [const { MaybeUninit::uninit() }; N],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Stack { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Stack { buf, len } => unsafe {
+                core::slice::from_raw_parts(buf.as_ptr() as *const T, *len)
+            },
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Stack { buf, len } => unsafe {
+                core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, *len)
+            },
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_and_push(&mut self, item: T) {
+        let mut v = Vec::with_capacity((N * 2).max(16));
+        if let Self::Stack { buf, len } = self {
+            let n = *len;
+            *len = 0;
+            // SAFETY: `0..n` are initialized; moving them into `v` and setting `len = 0` prevents double-drop.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.as_ptr() as *const T, v.as_mut_ptr(), n);
+                v.set_len(n);
+            }
+        }
+        v.push(item);
+        *self = Self::Heap(v);
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, item: T) {
+        match self {
+            Self::Stack { buf, len } => {
+                if *len < N {
+                    // SAFETY: `*len < N`.
+                    unsafe { buf.get_unchecked_mut(*len).write(item) };
+                    *len += 1;
+                } else {
+                    self.spill_and_push(item);
+                }
+            }
+            Self::Heap(v) => fast_push(v, item),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        match self {
+            Self::Stack { buf, len } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    // SAFETY: `*len` was initialized and is no longer counted in `len`.
+                    Some(unsafe { buf.get_unchecked(*len).assume_init_read() })
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Stack { buf, len } => {
+                let n = *len;
+                *len = 0;
+                if core::mem::needs_drop::<T>() {
+                    for slot in &mut buf[..n] {
+                        unsafe { slot.assume_init_drop() };
+                    }
+                }
+            }
+            Self::Heap(v) => v.clear(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<T> {
+        match &mut self {
+            Self::Heap(v) => core::mem::take(v),
+            Self::Stack { buf, len } => {
+                let n = *len;
+                *len = 0;
+                let mut v = Vec::with_capacity(n);
+                // SAFETY: `0..n` are initialized; setting `len = 0` prevents `Drop` from dropping them twice.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(buf.as_ptr() as *const T, v.as_mut_ptr(), n);
+                    v.set_len(n);
+                }
+                v
+            }
+        }
+    }
+}
+
+impl<T, const N: usize> Default for SmallBuf<T, N> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const N: usize> Drop for SmallBuf<T, N> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Self::Stack { buf, len } = self {
+            let n = *len;
+            *len = 0;
+            if core::mem::needs_drop::<T>() {
+                for slot in &mut buf[..n] {
+                    unsafe { slot.assume_init_drop() };
+                }
+            }
+        }
+    }
+}
+
+impl<T, const N: usize> core::ops::Deref for SmallBuf<T, N> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, const N: usize> core::ops::DerefMut for SmallBuf<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a SmallBuf<T, N> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+/// Fast total-order key for non-negative finite IEEE-754 doubles (`>= 0.0`), canonicalizing `-0.0`.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn pos_f64_to_ord64(x: f64) -> u64 {
+    (x + 0.0).to_bits()
+}
+
+/// Branchless SWAR IEEE-754 total-order bijection (`f32 -> u32`) for finite signed floats.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn f32_to_ord32(x: f32) -> u32 {
+    let u = (x + 0.0).to_bits();
+    u ^ (((u as i32) >> 31) as u32 | (1u32 << 31))
+}
+
+/// Inverse of [`f32_to_ord32`].
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn ord32_to_f32(o: u32) -> f32 {
+    f32::from_bits(o ^ (((!(o as i32)) >> 31) as u32 | (1u32 << 31)))
+}
 
 /// $O(1)$-reset generation-stamped sparse array (`bpath::Workspace::GenStamp`).
 ///
@@ -142,7 +411,7 @@ impl SwarBucketArena {
             self.tails.resize(new_len, 0);
         }
         let id = self.nodes.len() as u32;
-        self.nodes.push(u64::from(payload));
+        fast_push(&mut self.nodes, u64::from(payload));
         let tail = unsafe { *self.tails.get_unchecked(b) };
         if tail == 0 {
             unsafe {
@@ -500,5 +769,54 @@ mod tests {
         let ext2 = [(0, 40), (50, 90), (100, 140), (150, 190)];
         let g = coalesce_extents_dag(&ext2, 30, 100);
         assert_eq!(g, vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn fast_push_extend_smallbuf_and_f32_ord_exact() {
+        let mut v = Vec::new();
+        for i in 0..100u32 {
+            fast_push(&mut v, i);
+        }
+        assert_eq!(v.len(), 100);
+        assert_eq!(v[99], 99);
+
+        let mut b = Vec::new();
+        fast_extend_bytes(&mut b, b"hello ");
+        fast_extend_bytes(&mut b, b"world");
+        assert_eq!(b.as_slice(), b"hello world");
+
+        // SmallBuf stack path, pop, spill-to-heap, and drop safety with String
+        let mut sb = SmallBuf::<alloc::string::String, 4>::new();
+        for i in 0..4 {
+            sb.push(alloc::format!("k{i}"));
+        }
+        assert!(matches!(sb, SmallBuf::Stack { .. }));
+        assert_eq!(sb.pop().as_deref(), Some("k3"));
+        sb.push(alloc::string::String::from("k3b"));
+        sb.push(alloc::string::String::from("k4"));
+        assert!(matches!(sb, SmallBuf::Heap(_)));
+        assert_eq!(sb.len(), 5);
+        assert_eq!(sb[4], "k4");
+        let vec_out = sb.into_vec();
+        assert_eq!(vec_out, vec!["k0", "k1", "k2", "k3b", "k4"]);
+
+        let mut sb2 = SmallBuf::<alloc::string::String, 4>::new();
+        sb2.push(alloc::string::String::from("a"));
+        sb2.push(alloc::string::String::from("b"));
+        sb2.clear();
+        assert!(sb2.is_empty());
+
+        let fvals = [-100.0f32, -1.5, -0.0, 0.0, 1.5, 100.0];
+        for w in fvals.windows(2) {
+            let a = f32_to_ord32(w[0]);
+            let b = f32_to_ord32(w[1]);
+            if w[0] == 0.0 && w[1] == 0.0 {
+                assert_eq!(a, b);
+            } else {
+                assert!(a < b);
+            }
+            assert_eq!(ord32_to_f32(a), if w[0] == 0.0 { 0.0 } else { w[0] });
+        }
+        assert_eq!(pos_f64_to_ord64(-0.0), pos_f64_to_ord64(0.0));
     }
 }

@@ -6,23 +6,23 @@ use std::hint::black_box;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
-use tanukijson::json_scan::scan_tokens_only_bytes_into;
-use tanukijson::ondemand::for_each_ndjson_lazy_batch;
-use tanukijson::tape::for_each_ndjson_tape_batch;
+use tanukijson::ondemand::for_each_ndjson_lazy_batch_bytes;
+use tanukijson::tape::for_each_ndjson_tape_batch_bytes;
 use tanukijson::tesla::store::{PackBuilder, scan_ndjson_mask_slice_par, scan_ndjson_slice};
 use tanukijson::tesla::{
     DEFAULT_BLOCK_BYTES, JsonMask, NibblePrefilter, build_query512, build_query512_any,
     extract_i64_after_key, extract_u64_after_key,
 };
 use tanukijson::venturi::{
-    ColKind, ColSpec, ProjectionPlan, ProjectorConfig, VenturiStore, project_ndjson_par,
+    ColKind, ColSpec, ProjectionPlan, ProjectorConfig, VenturiStore, project_ndjson_par_bytes,
 };
 use tanukijson::{
-    FlatArena, KeyChoker, LazyOndemand, LazyValue, ParserScratch, SlimBitmasks, StringSpan, Tape,
-    TokenOndemand, effective_threads, for_each_ndjson_token_batch, global_pool,
+    AdaptiveQuery, EngineRoute, FlatArena, KeyChoker, LazyOndemand, LazyValue, ParserScratch,
+    SlimBitmasks, StringSpan, Tape, TokenOndemand, TokenValue, effective_threads,
+    for_each_ndjson_token_batch, for_each_ndjson_token_batch_bytes, global_pool,
     minify_bytes_checked_into, minify_into, parse_flat_bytes_into, parse_tape_bytes_into,
-    parse_tape_into, scan_slim_bitmasks_into, scan_tokens_only_into, set_global_threads,
-    validate_utf8_str,
+    parse_tape_into, scan_slim_bitmasks_into, scan_tokens_only_bytes_into, scan_tokens_only_into,
+    set_global_threads, validate_utf8_str,
 };
 
 thread_local! {
@@ -208,40 +208,56 @@ fn fold_amz_doc_lazy(
     Ok(())
 }
 
+#[inline(always)]
+fn fold_amz_doc_tok(
+    doc: TokenValue<'_, '_, '_>,
+    sbuf: &mut Vec<u8>,
+    mp: &mut AmzMap,
+) -> Result<bool, tanukijson::JsonParseError> {
+    let mut arr = doc.array()?;
+    let _ = arr.skip_next()?;
+    let br = arr.next_str_in(sbuf)?.flatten().unwrap_or("");
+    let _ = arr.skip_next()?;
+    let _ = arr.skip_next()?;
+    let _ = arr.skip_next()?;
+    let Some(rat_v) = arr.next_value()? else {
+        return Ok(true);
+    };
+    let Some(rat) = rat_v.as_f64()? else {
+        return Ok(true);
+    };
+    let _ = arr.skip_next()?;
+    let rev = arr
+        .next_value()?
+        .map(|v| v.as_u64())
+        .transpose()?
+        .flatten()
+        .unwrap_or(0);
+    if let Some(e) = mp.get_mut(br) {
+        e.0 += rat * rev as f64;
+        e.1 += rev;
+    } else {
+        mp.insert(br.to_owned(), (rat * rev as f64, rev));
+    }
+    Ok(true)
+}
+
 fn fold_amz_chunk_tok(
     chunk: &str,
     sc: &mut ParserScratch,
     sbuf: &mut Vec<u8>,
     mp: &mut AmzMap,
 ) -> Result<(), tanukijson::JsonParseError> {
-    for_each_ndjson_token_batch(chunk, sc, |doc| {
-        let mut arr = doc.array()?;
-        let _ = arr.skip_next()?;
-        let br = arr.next_str_in(sbuf)?.flatten().unwrap_or("");
-        let _ = arr.skip_next()?;
-        let _ = arr.skip_next()?;
-        let _ = arr.skip_next()?;
-        let Some(rat_v) = arr.next_value()? else {
-            return Ok(true);
-        };
-        let Some(rat) = rat_v.as_f64()? else {
-            return Ok(true);
-        };
-        let _ = arr.skip_next()?;
-        let rev = arr
-            .next_value()?
-            .map(|v| v.as_u64())
-            .transpose()?
-            .flatten()
-            .unwrap_or(0);
-        if let Some(e) = mp.get_mut(br) {
-            e.0 += rat * rev as f64;
-            e.1 += rev;
-        } else {
-            mp.insert(br.to_owned(), (rat * rev as f64, rev));
-        }
-        Ok(true)
-    })
+    for_each_ndjson_token_batch(chunk, sc, |doc| fold_amz_doc_tok(doc, sbuf, mp))
+}
+
+fn fold_amz_chunk_tok_bytes(
+    chunk: &[u8],
+    sc: &mut ParserScratch,
+    sbuf: &mut Vec<u8>,
+    mp: &mut AmzMap,
+) -> Result<(), tanukijson::JsonParseError> {
+    for_each_ndjson_token_batch_bytes(chunk, sc, |doc| fold_amz_doc_tok(doc, sbuf, mp))
 }
 
 fn run_duid_lazy_impl(b: &[u8], trust_utf8: bool, od_sc: &mut ParserScratch, uids: &mut Vec<u64>) {
@@ -1223,7 +1239,7 @@ fn main() {
     let (mut amz_brands, mut amz_rev) = (0usize, 0u64);
     let g_amz_lazy_1t_u8 = bench_gbps(amz_b.len(), || {
         let mut mp = AmzMap::with_capacity_and_hasher(32, Default::default());
-        for_each_ndjson_lazy_batch(validate_utf8(amz_b), &mut od_sc, |doc| {
+        for_each_ndjson_lazy_batch_bytes(amz_b, &mut od_sc, |doc| {
             fold_amz_doc_lazy(doc, &mut mp)?;
             Ok(true)
         })
@@ -1232,20 +1248,22 @@ fn main() {
         amz_rev = mp.values().map(|v| v.1).sum();
         black_box(amz_rev);
     });
-    let mut run_amz_tok_1t = |s: &str| {
+    let mut run_amz_tok_1t_u8 = |b: &[u8]| {
         let mut mp = AmzMap::with_capacity_and_hasher(32, Default::default());
-        fold_amz_chunk_tok(s, &mut od_sc, &mut sbuf, &mut mp).unwrap();
+        fold_amz_chunk_tok_bytes(b, &mut od_sc, &mut sbuf, &mut mp).unwrap();
         let rev: u64 = mp.values().map(|v| v.1).sum();
         black_box(rev);
         (mp.len(), rev)
     };
-    let (tok_b, tok_r) = run_amz_tok_1t(validate_utf8(amz_b));
+    let (tok_b, tok_r) = run_amz_tok_1t_u8(amz_b);
     assert_eq!((tok_b, tok_r), (amz_brands, amz_rev));
     let g_amz_tok_1t_u8 = bench_gbps(amz_b.len(), || {
-        run_amz_tok_1t(validate_utf8(amz_b));
+        run_amz_tok_1t_u8(amz_b);
     });
     let g_amz_tok_1t_str = bench_gbps(amz_b.len(), || {
-        run_amz_tok_1t(amz_s);
+        let mut mp = AmzMap::with_capacity_and_hasher(32, Default::default());
+        fold_amz_chunk_tok(amz_s, &mut od_sc, &mut sbuf, &mut mp).unwrap();
+        black_box(mp.values().map(|v| v.1).sum::<u64>());
     });
 
     let run_amz_pool_mt = |use_token: bool| -> (usize, u64) {
@@ -1254,17 +1272,17 @@ fn main() {
         }
         global_pool().scope_units(amz_chunks.len(), 2, &|wid, tid| {
             let (s_idx, e_idx) = amz_chunks[tid];
-            let chunk = validate_utf8(&amz_b[s_idx..e_idx]);
+            let chunk = &amz_b[s_idx..e_idx];
             let mut mp = amz_locals[wid].lock().unwrap();
             TLS_SCRATCH.with(|sc_cell| {
                 let mut sc = sc_cell.borrow_mut();
                 if use_token {
                     TLS_SBUF.with(|sb_cell| {
                         let mut local_sbuf = sb_cell.borrow_mut();
-                        fold_amz_chunk_tok(chunk, &mut sc, &mut local_sbuf, &mut mp).unwrap();
+                        fold_amz_chunk_tok_bytes(chunk, &mut sc, &mut local_sbuf, &mut mp).unwrap();
                     });
                 } else {
-                    for_each_ndjson_lazy_batch(chunk, &mut sc, |doc| {
+                    for_each_ndjson_lazy_batch_bytes(chunk, &mut sc, |doc| {
                         fold_amz_doc_lazy(doc, &mut mp)?;
                         Ok(true)
                     })
@@ -1338,11 +1356,11 @@ fn main() {
         ..ProjectorConfig::default()
     };
 
-    // Category A: Full JSON Parse of every line (&[u8] UTF-8 validated, no byte prefilter)
+    // Category A: Full JSON Parse of every line (&[u8] single-pass fused UTF-8 validation, no byte prefilter)
     let mut sum_all = 0i64;
     let g_nd_tape_1t_u8 = bench_gbps(nd_b.len(), || {
         let mut s = 0i64;
-        for_each_ndjson_tape_batch(validate_utf8(nd_b), &mut scratch, &mut tape, |tp| {
+        for_each_ndjson_tape_batch_bytes(nd_b, &mut scratch, &mut tape, |tp| {
             s += tp
                 .root()
                 .get("latency_us")
@@ -1356,7 +1374,7 @@ fn main() {
     let mut tok_sum_all = 0i64;
     let g_nd_tok_1t_u8 = bench_gbps(nd_b.len(), || {
         let mut s = 0i64;
-        for_each_ndjson_token_batch(validate_utf8(nd_b), &mut od_sc, |doc| {
+        for_each_ndjson_token_batch_bytes(nd_b, &mut od_sc, |doc| {
             if let Some(v) = doc.object()?.find_field("latency_us")?.as_i64()? {
                 s += v;
             }
@@ -1371,11 +1389,11 @@ fn main() {
     let run_nd_all_pool_mt = || -> i64 {
         global_pool().scope_units(nd_chunks.len(), 2, &|_, tid| {
             let (s_idx, e_idx) = nd_chunks[tid];
-            let chunk = validate_utf8(&nd_b[s_idx..e_idx]);
+            let chunk = &nd_b[s_idx..e_idx];
             let mut acc = 0i64;
             TLS_SCRATCH.with(|sc_cell| {
                 let mut sc = sc_cell.borrow_mut();
-                for_each_ndjson_token_batch(chunk, &mut sc, |doc| {
+                for_each_ndjson_token_batch_bytes(chunk, &mut sc, |doc| {
                     if let Some(v) = doc.object()?.find_field("latency_us")?.as_i64()? {
                         acc += v;
                     }
@@ -1393,11 +1411,7 @@ fn main() {
     });
 
     let run_venturi_mt_u8 = || -> i64 {
-        global_pool().scope_units(nd_chunks.len(), 2, &|_, tid| {
-            let (s_idx, e_idx) = nd_chunks[tid];
-            black_box(validate_utf8(&nd_b[s_idx..e_idx]).len());
-        });
-        project_ndjson_par(&nd400, &plan_lat, &cfg_proj, |b| {
+        project_ndjson_par_bytes(nd_b, &plan_lat, &cfg_proj, |b| {
             b.i64_slice(0).unwrap().iter().copied().sum::<i64>()
         })
         .unwrap()
@@ -1415,7 +1429,7 @@ fn main() {
     let mut err_id_sum = 0u64;
     let g_nd_sel_tok_1t_u8 = bench_gbps(nd_b.len(), || {
         err_ids_1t.clear();
-        for_each_ndjson_token_batch(validate_utf8(nd_b), &mut od_sc, |doc| {
+        for_each_ndjson_token_batch_bytes(nd_b, &mut od_sc, |doc| {
             let mut obj = doc.object()?;
             let id = obj.find_field("id")?.as_u64()?.unwrap_or(0);
             if obj.find_field("status")?.as_str_in(&mut sbuf)? == Some("error") {
@@ -1431,14 +1445,14 @@ fn main() {
     let run_nd_sel_tok_mt = || -> (usize, u64) {
         global_pool().scope_units(nd_chunks.len(), 2, &|_, tid| {
             let (s_idx, e_idx) = nd_chunks[tid];
-            let chunk = validate_utf8(&nd_b[s_idx..e_idx]);
+            let chunk = &nd_b[s_idx..e_idx];
             let mut ids = nd_id_slots[tid].lock().unwrap();
             ids.clear();
             TLS_SCRATCH.with(|sc_cell| {
                 TLS_SBUF.with(|sb_cell| {
                     let mut sc = sc_cell.borrow_mut();
                     let mut local_sbuf = sb_cell.borrow_mut();
-                    for_each_ndjson_token_batch(chunk, &mut sc, |doc| {
+                    for_each_ndjson_token_batch_bytes(chunk, &mut sc, |doc| {
                         let mut obj = doc.object()?;
                         let id = obj.find_field("id")?.as_u64()?.unwrap_or(0);
                         if obj.find_field("status")?.as_str_in(&mut local_sbuf)? == Some("error") {
@@ -1468,7 +1482,7 @@ fn main() {
     let mut filt_sum = 0i64;
     let g_nd_agg_tok_1t_u8 = bench_gbps(nd_b.len(), || {
         let mut acc = 0i64;
-        for_each_ndjson_token_batch(validate_utf8(nd_b), &mut od_sc, |doc| {
+        for_each_ndjson_token_batch_bytes(nd_b, &mut od_sc, |doc| {
             let mut obj = doc.object()?;
             if obj.find_field("status")?.as_str_in(&mut sbuf)? == Some("error")
                 && let Some(lat) = obj.find_field("latency_us")?.as_i64()?
@@ -1485,13 +1499,13 @@ fn main() {
     let run_nd_agg_tok_mt = || -> i64 {
         global_pool().scope_units(nd_chunks.len(), 2, &|_, tid| {
             let (s_idx, e_idx) = nd_chunks[tid];
-            let chunk = validate_utf8(&nd_b[s_idx..e_idx]);
+            let chunk = &nd_b[s_idx..e_idx];
             let mut acc = 0i64;
             TLS_SCRATCH.with(|sc_cell| {
                 TLS_SBUF.with(|sb_cell| {
                     let mut sc = sc_cell.borrow_mut();
                     let mut local_sbuf = sb_cell.borrow_mut();
-                    for_each_ndjson_token_batch(chunk, &mut sc, |doc| {
+                    for_each_ndjson_token_batch_bytes(chunk, &mut sc, |doc| {
                         let mut obj = doc.object()?;
                         if obj.find_field("status")?.as_str_in(&mut local_sbuf)? == Some("error")
                             && let Some(lat) = obj.find_field("latency_us")?.as_i64()?
@@ -1703,7 +1717,7 @@ fn main() {
     let mut hyb_sum = 0i64;
     let g_hyb_tok_1t_u8 = bench_gbps(nd_b.len(), || {
         let (mut cnt, mut acc) = (0usize, 0i64);
-        for_each_ndjson_token_batch(validate_utf8(nd_b), &mut od_sc, |doc| {
+        for_each_ndjson_token_batch_bytes(nd_b, &mut od_sc, |doc| {
             let mut obj = doc.object()?;
             let is_ok = obj.find_field("status")?.as_str_in(&mut sbuf)? == Some("ok");
             let lat = obj.find_field("latency_us")?.as_i64()?.unwrap_or(0);
@@ -1727,13 +1741,13 @@ fn main() {
     let run_hyb_tok_mt = || -> (usize, i64) {
         global_pool().scope_units(nd_chunks.len(), 2, &|_, tid| {
             let (s_idx, e_idx) = nd_chunks[tid];
-            let chunk = validate_utf8(&nd_b[s_idx..e_idx]);
+            let chunk = &nd_b[s_idx..e_idx];
             let (mut cnt, mut acc) = (0usize, 0i64);
             TLS_SCRATCH.with(|sc_cell| {
                 TLS_SBUF.with(|sb_cell| {
                     let mut sc = sc_cell.borrow_mut();
                     let mut local_sbuf = sb_cell.borrow_mut();
-                    for_each_ndjson_token_batch(chunk, &mut sc, |doc| {
+                    for_each_ndjson_token_batch_bytes(chunk, &mut sc, |doc| {
                         let mut obj = doc.object()?;
                         let is_ok =
                             obj.find_field("status")?.as_str_in(&mut local_sbuf)? == Some("ok");
@@ -1843,11 +1857,87 @@ fn main() {
         black_box(res);
     });
 
-    // 1T baselines for Venturi Tier 1 & Tesla streaming
+    // 5) Unified AdaptiveQuery (Rule 0 JSONC + Rule 2 64-line pilot selectivity calibration)
+    let plan_adap_dense = ProjectionPlan::compile(&[
+        ColSpec {
+            pointer: "/status",
+            kind: ColKind::DictStr,
+        },
+        ColSpec {
+            pointer: "/latency_us",
+            kind: ColKind::I64,
+        },
+    ])
+    .unwrap();
+    let plan_adap_sel = ProjectionPlan::compile(&[
+        ColSpec {
+            pointer: "/status",
+            kind: ColKind::DictStr,
+        },
+        ColSpec {
+            pointer: "/id",
+            kind: ColKind::U64,
+        },
+    ])
+    .unwrap();
+    let plan_adap_hyb = ProjectionPlan::compile(&[
+        ColSpec {
+            pointer: "/status",
+            kind: ColKind::DictStr,
+        },
+        ColSpec {
+            pointer: "/msg",
+            kind: ColKind::RawStr,
+        },
+        ColSpec {
+            pointer: "/latency_us",
+            kind: ColKind::I64,
+        },
+    ])
+    .unwrap();
+    let q_adap_dense = AdaptiveQuery::new(&plan_adap_dense).where_str_eq("/status", "ok");
+    let q_adap_sparse = AdaptiveQuery::new(&plan_adap_sel).where_str_eq("/status", "error");
+    let q_adap_hyb = AdaptiveQuery::new(&plan_adap_hyb)
+        .where_str_eq("/status", "ok")
+        .where_str_contains("/msg", "nvme0");
+    let (_, st_d) = q_adap_dense
+        .execute_par_bytes(nd_b, |b, sel| b.sum_i64(1, sel))
+        .unwrap();
+    assert_eq!(st_d.route, Some(EngineRoute::VenturiLaminar));
+    let (s_ids, st_s) = q_adap_sparse
+        .execute_par_bytes(nd_b, |b, sel| b.sum_u64(1, sel))
+        .unwrap();
+    assert_eq!(st_s.route, Some(EngineRoute::TeslaDiode { predicate_idx: 0 }));
+    assert_eq!(s_ids.into_iter().sum::<u64>(), err_id_sum);
+    let (h_sums, st_h) = q_adap_hyb
+        .execute_par_bytes(nd_b, |b, sel| b.sum_i64(2, sel))
+        .unwrap();
+    assert_eq!(st_h.route, Some(EngineRoute::TeslaDiode { predicate_idx: 1 }));
+    assert_eq!(h_sums.into_iter().sum::<i64>(), hyb_sum);
+
+    let g_adap_dense_mt = bench_gbps(nd_b.len(), || {
+        let (v, _) = q_adap_dense
+            .execute_par_bytes(nd_b, |b, sel| b.sum_i64(1, sel))
+            .unwrap();
+        black_box(v.into_iter().sum::<i64>());
+    });
+    let g_adap_sparse_mt = bench_gbps(nd_b.len(), || {
+        let (v, _) = q_adap_sparse
+            .execute_par_bytes(nd_b, |b, sel| b.sum_u64(1, sel))
+            .unwrap();
+        black_box(v.into_iter().sum::<u64>());
+    });
+    let g_adap_hyb_mt = bench_gbps(nd_b.len(), || {
+        let (v, _) = q_adap_hyb
+            .execute_par_bytes(nd_b, |b, sel| b.sum_i64(2, sel))
+            .unwrap();
+        black_box(v.into_iter().sum::<i64>());
+    });
+
+    // 1T baselines for Venturi Tier 1, Tesla streaming & AdaptiveQuery
     set_global_threads(1);
     let g_nd_venturi_1t_u8 = bench_gbps(nd_b.len(), || {
-        let s = validate_utf8(nd_b);
-        let sum: i64 = project_ndjson_par(s, &plan_lat, &cfg_proj, |b| {
+        let sum: i64 = project_ndjson_par_bytes(nd_b, &plan_lat, &cfg_proj, |b| {
             b.i64_slice(0).unwrap().iter().copied().sum::<i64>()
         })
         .unwrap()
@@ -1863,6 +1953,27 @@ fn main() {
     });
     let g_hyb_tesla_1t = bench_gbps(nd_b.len(), || {
         black_box(run_hyb_tesla());
+    });
+    let g_adap_dense_1t = bench_gbps(nd_b.len(), || {
+        let mut s = 0i64;
+        let _ = q_adap_dense
+            .execute_bytes(nd_b, |b, sel| s += b.sum_i64(1, sel))
+            .unwrap();
+        black_box(s);
+    });
+    let g_adap_sparse_1t = bench_gbps(nd_b.len(), || {
+        let mut s = 0u64;
+        let _ = q_adap_sparse
+            .execute_bytes(nd_b, |b, sel| s += b.sum_u64(1, sel))
+            .unwrap();
+        black_box(s);
+    });
+    let g_adap_hyb_1t = bench_gbps(nd_b.len(), || {
+        let mut s = 0i64;
+        let _ = q_adap_hyb
+            .execute_bytes(nd_b, |b, sel| s += b.sum_i64(2, sel))
+            .unwrap();
+        black_box(s);
     });
 
     println!(
@@ -1913,5 +2024,14 @@ fn main() {
         hyb_tv_read_pct,
         hyb_tv_lazy_first_ms,
         g_hyb_tv_lazy
+    );
+    println!(
+        "N5_ADAPTIVE|ndjson_400k|dense_1t={:6.2}|dense_mt={:6.2}|sparse_1t={:6.2}|sparse_mt={:6.2}|hyb_1t={:6.2}|hyb_mt={:6.2}",
+        g_adap_dense_1t,
+        g_adap_dense_mt,
+        g_adap_sparse_1t,
+        g_adap_sparse_mt,
+        g_adap_hyb_1t,
+        g_adap_hyb_mt
     );
 }

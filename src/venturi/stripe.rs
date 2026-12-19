@@ -442,6 +442,8 @@ impl DynamicCol {
         self.validity[row >> 6] &= !(1u64 << (row & 63));
     }
 
+    #[cold]
+    #[inline(never)]
     fn init_data(&mut self, kind: DynKind, n_rows: usize) {
         self.kind = kind;
         self.data = Some(match kind {
@@ -462,6 +464,8 @@ impl DynamicCol {
         });
     }
 
+    #[cold]
+    #[inline(never)]
     fn promote_u64_to_i64(&mut self, n_rows: usize) -> bool {
         let Some(ColumnData::U64(old)) = self.data.as_ref() else {
             return false;
@@ -480,6 +484,8 @@ impl DynamicCol {
         true
     }
 
+    #[cold]
+    #[inline(never)]
     fn promote_to_f64(&mut self, n_rows: usize) {
         let mut nv = std::vec![0.0f64; n_rows];
         match self.data.as_ref() {
@@ -499,6 +505,8 @@ impl DynamicCol {
         self.data = Some(ColumnData::F64(nv));
     }
 
+    #[cold]
+    #[inline(never)]
     fn promote_dict_to_raw(&mut self, n_rows: usize) {
         let Some(ColumnData::DictStr { codes, dict, .. }) = self.data.as_ref() else {
             return;
@@ -519,6 +527,8 @@ impl DynamicCol {
         self.data = Some(ColumnData::RawStr { spans, bytes });
     }
 
+    #[cold]
+    #[inline(never)]
     fn demote_to_mixed(&mut self, n_rows: usize, residuals: &mut SparseResiduals) {
         self.spill_to_residuals(n_rows, residuals);
         self.kind = DynKind::Mixed;
@@ -1743,37 +1753,65 @@ fn unpack_bits(
     let nbytes = usize::try_from(nbits.div_ceil(8)).map_err(|_| "packed bits overflow")?;
     let bytes = cur.take(nbytes, "packed bits truncated")?;
     out.reserve(n);
+    let base_len = out.len();
     match bw {
         4 => {
             let pairs = n / 2;
-            for &b in &bytes[..pairs] {
-                out.push(u64::from(b & 0x0F));
-                out.push(u64::from(b >> 4));
-            }
-            if (n & 1) != 0 {
-                out.push(u64::from(bytes[pairs] & 0x0F));
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(base_len);
+                for &b in &bytes[..pairs] {
+                    dst.write(u64::from(b & 0x0F));
+                    dst.add(1).write(u64::from(b >> 4));
+                    dst = dst.add(2);
+                }
+                if (n & 1) != 0 {
+                    dst.write(u64::from(bytes[pairs] & 0x0F));
+                }
+                out.set_len(base_len + n);
             }
             return Ok(());
         }
         8 => {
-            out.extend(bytes[..n].iter().map(|&b| u64::from(b)));
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(base_len);
+                for &b in &bytes[..n] {
+                    dst.write(u64::from(b));
+                    dst = dst.add(1);
+                }
+                out.set_len(base_len + n);
+            }
             return Ok(());
         }
         16 => {
-            for c in bytes[..n * 2].as_chunks::<2>().0 {
-                out.push(u64::from(u16::from_le_bytes(*c)));
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(base_len);
+                for c in bytes[..n * 2].as_chunks::<2>().0 {
+                    dst.write(u64::from(u16::from_le_bytes(*c)));
+                    dst = dst.add(1);
+                }
+                out.set_len(base_len + n);
             }
             return Ok(());
         }
         32 => {
-            for c in bytes[..n * 4].as_chunks::<4>().0 {
-                out.push(u64::from(u32::from_le_bytes(*c)));
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(base_len);
+                for c in bytes[..n * 4].as_chunks::<4>().0 {
+                    dst.write(u64::from(u32::from_le_bytes(*c)));
+                    dst = dst.add(1);
+                }
+                out.set_len(base_len + n);
             }
             return Ok(());
         }
         64 => {
-            for c in bytes[..n * 8].as_chunks::<8>().0 {
-                out.push(u64::from_le_bytes(*c));
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(base_len);
+                for c in bytes[..n * 8].as_chunks::<8>().0 {
+                    dst.write(u64::from_le_bytes(*c));
+                    dst = dst.add(1);
+                }
+                out.set_len(base_len + n);
             }
             return Ok(());
         }

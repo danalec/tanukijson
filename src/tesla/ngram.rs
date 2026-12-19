@@ -125,35 +125,48 @@ impl JsonSig512 {
 }
 #[inline(always)]
 fn filter_active<'a, F: Fn(u32) -> &'a [u64; 8]>(
-    active: Vec<u32>,
+    mut active: Vec<u32>,
     sig_at: &F,
     mut keep_fn: impl FnMut(&[u64; 8]) -> bool,
 ) -> (Vec<u32>, usize) {
-    let (mut pruned, mut out) = (0usize, Vec::with_capacity(active.len()));
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    for (idx, &i) in active.iter().enumerate() {
-        if let Some(&pf_idx) = active.get(idx + 4) {
+    let orig_len = active.len();
+    let base = active.as_mut_ptr();
+    let mut dst = base;
+    let mut idx = 0usize;
+    // 2-way software-pipelined, branchless in-place compaction (zero second `Vec` allocation).
+    while idx + 2 <= orig_len {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        if idx + 6 < orig_len {
             unsafe {
+                let pf = *base.add(idx + 6);
                 crate::x86_arch::_mm_prefetch::<{ crate::x86_arch::_MM_HINT_T0 }>(
-                    sig_at(pf_idx).as_ptr() as *const i8,
+                    sig_at(pf).as_ptr() as *const i8,
                 );
             }
         }
-        if keep_fn(sig_at(i)) {
-            out.push(i);
-        } else {
-            pruned += 1;
+        unsafe {
+            let i0 = *base.add(idx);
+            let i1 = *base.add(idx + 1);
+            let k0 = keep_fn(sig_at(i0));
+            let k1 = keep_fn(sig_at(i1));
+            *dst = i0;
+            dst = dst.add(usize::from(k0));
+            *dst = i1;
+            dst = dst.add(usize::from(k1));
+        }
+        idx += 2;
+    }
+    if idx < orig_len {
+        unsafe {
+            let i0 = *base.add(idx);
+            let k0 = keep_fn(sig_at(i0));
+            *dst = i0;
+            dst = dst.add(usize::from(k0));
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    for i in active {
-        if keep_fn(sig_at(i)) {
-            out.push(i);
-        } else {
-            pruned += 1;
-        }
-    }
-    (out, pruned)
+    let kept = ((dst as usize) - (base as usize)) / core::mem::size_of::<u32>();
+    active.truncate(kept);
+    (active, orig_len - kept)
 }
 #[inline(always)]
 fn filter_active_queries<'a, F: Fn(u32) -> &'a [u64; 8]>(
@@ -198,7 +211,7 @@ mod x86 {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,bmi1,lzcnt")]
     pub(super) unsafe fn prune_avx512<'a, F: Fn(u32) -> &'a [u64; 8]>(active: Vec<u32>, queries: &[JsonSig512], sig_at: F) -> (Vec<u32>, usize) {
         unsafe {
             if queries.len() == 1 {
@@ -235,7 +248,7 @@ mod x86 {
             filter_active(active, &sig_at, |doc| *doc == [0; 8] || queries.iter().any(|q| contains_avx512(doc, &q.w)))
         }
     }
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,lzcnt")]
     pub(super) unsafe fn prune_avx2<'a, F: Fn(u32) -> &'a [u64; 8]>(active: Vec<u32>, queries: &[JsonSig512], sig_at: F) -> (Vec<u32>, usize) {
         unsafe {
             if queries.len() == 1 {
@@ -331,8 +344,8 @@ pub(crate) fn prune_active_sigs<'a, F: Fn(u32) -> &'a [u64; 8]>(
         return (active, 0);
     }
     crate::dispatch_arch!(
-        avx512f(true) => unsafe { x86::prune_avx512(active, queries, sig_at) },
-        avx2(true) => unsafe { x86::prune_avx2(active, queries, sig_at) },
+        avx512f(detect::bmi2_popcnt()) => unsafe { x86::prune_avx512(active, queries, sig_at) },
+        avx2(detect::bmi2_popcnt()) => unsafe { x86::prune_avx2(active, queries, sig_at) },
         sse(detect::sse4_1()) => unsafe { x86::prune_sse41(active, queries, sig_at) },
         neon(true) => filter_active_queries(active, queries, &sig_at, neon_n::contains),
         wasm(true) => filter_active_queries(active, queries, &sig_at, wasm_n::contains),

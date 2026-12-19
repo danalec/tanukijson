@@ -208,7 +208,7 @@ impl CompiledJsonPath {
                     segments.push(match sels.as_slice() {
                         [PathSelector::Field(k)] => PathSegment::RecursiveField(k.clone()),
                         [PathSelector::Wildcard] => PathSegment::RecursiveWildcard,
-                        _ => PathSegment::RecursiveUnion(sels),
+                        _ => PathSegment::RecursiveUnion(sels.into_vec()),
                     });
                 } else {
                     let (ident, ni) = parse_dot_ident(s, i)?;
@@ -221,10 +221,10 @@ impl CompiledJsonPath {
                     });
                 }
             } else if bytes[i] == b'[' {
-                let (mut sels, ni) = parse_bracket_selectors(s, i)?;
+                let (sels, ni) = parse_bracket_selectors(s, i)?;
                 i = ni;
                 if sels.len() == 1 {
-                    match sels.pop().expect("len == 1") {
+                    match sels.into_vec().pop().expect("len == 1") {
                         PathSelector::Field(k) => segments.push(PathSegment::Field(k)),
                         PathSelector::Index(idx) => {
                             non_det |= idx < 0;
@@ -241,7 +241,7 @@ impl CompiledJsonPath {
                     }
                 } else {
                     non_det = true;
-                    segments.push(PathSegment::Union(sels));
+                    segments.push(PathSegment::Union(sels.into_vec()));
                 }
             } else {
                 return Err(inv_fmt(format_args!(
@@ -372,7 +372,7 @@ fn decode_bracket_quoted(
 fn parse_bracket_selectors(
     s: &str,
     open_idx: usize,
-) -> Result<(Vec<PathSelector>, usize), QueryError> {
+) -> Result<(crate::bpath_prim::SmallBuf<PathSelector, 4>, usize), QueryError> {
     let parse_int = |p: &str, raw: &str| {
         let pb = p.as_bytes();
         let valid_syntax = if pb == b"0" {
@@ -397,7 +397,11 @@ fn parse_bracket_selectors(
             .then(|| parse_int(p.trim(), raw))
             .transpose()
     };
-    let (bytes, mut i, mut out) = (s.as_bytes(), open_idx + 1, Vec::new());
+    let (bytes, mut i, mut out) = (
+        s.as_bytes(),
+        open_idx + 1,
+        crate::bpath_prim::SmallBuf::<PathSelector, 4>::new(),
+    );
     loop {
         i += bytes[i..]
             .iter()
@@ -796,28 +800,31 @@ impl<'t, 'a> QueryNode<'t> for TapeValue<'t, 'a> {
             return;
         }
         if step > 0 {
-            let mut indices = Vec::new();
-            for_each_slice_index(len, start, end, step, |u| indices.push(u));
-            if indices.is_empty() {
+            let len_i = len as isize;
+            let norm = |idx: isize| if idx < 0 { len_i + idx } else { idx };
+            let lo = norm(start.unwrap_or(0)).clamp(0, len_i) as usize;
+            let hi = norm(end.unwrap_or(len_i)).clamp(0, len_i) as usize;
+            if lo >= hi {
                 return;
             }
-            out.reserve(indices.len());
-            let (mut want_pos, mut next_idx, mut target) = (0usize, 0usize, indices[0]);
-            for v in self.array_iter() {
+            let step_u = step as usize;
+            out.reserve((hi - lo).div_ceil(step_u));
+            let mut target = lo;
+            for (next_idx, v) in self.array_iter().enumerate() {
                 if next_idx == target {
-                    out.push(v);
-                    want_pos += 1;
-                    if want_pos == indices.len() {
+                    crate::bpath_prim::fast_push(out, v);
+                    target = target.saturating_add(step_u);
+                    if target >= hi {
                         break;
                     }
-                    target = indices[want_pos];
                 }
-                next_idx += 1;
             }
         } else {
             // Single O(N) collect of tape handles, then O(K) reverse slice indexing (eliminates O(N^2)).
             let all: Vec<Self> = self.array_iter().collect();
-            for_each_slice_index(all.len(), start, end, step, |u| out.push(all[u]));
+            for_each_slice_index(all.len(), start, end, step, |u| {
+                crate::bpath_prim::fast_push(out, all[u]);
+            });
         }
     }
 }
@@ -1524,6 +1531,36 @@ impl<'c, 'a, 's> QueryNode<'c> for TokenQueryNode<'c, 'a, 's> {
 }
 
 fn eval_ondemand_with<'a, F>(
+    path: &CompiledJsonPath,
+    od: &mut TokenOndemand<'a, '_>,
+    visit: F,
+) -> Result<(), JsonParseError>
+where
+    F: FnMut(TokenValue<'_, 'a, '_>) -> Result<(), JsonParseError>,
+{
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if crate::detect::bmi2_popcnt() {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn run_bmi<'a, F>(
+            path: &CompiledJsonPath,
+            od: &mut TokenOndemand<'a, '_>,
+            visit: F,
+        ) -> Result<(), JsonParseError>
+        where
+            F: FnMut(TokenValue<'_, 'a, '_>) -> Result<(), JsonParseError>,
+        {
+            eval_ondemand_with_core(path, od, visit)
+        }
+        return unsafe { run_bmi(path, od, visit) };
+    }
+    eval_ondemand_with_core(path, od, visit)
+}
+
+#[inline(always)]
+fn eval_ondemand_with_core<'a, F>(
     path: &CompiledJsonPath,
     od: &mut TokenOndemand<'a, '_>,
     mut visit: F,

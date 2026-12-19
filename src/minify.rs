@@ -143,8 +143,8 @@ fn chunk_string_parity(bytes: &[u8], init_esc: bool) -> bool {
         any(target_arch = "x86_64", target_arch = "x86"),
         target_feature = "sse2"
     ))]
-    if detect::avx2() && bytes.len() >= 64 {
-        #[target_feature(enable = "avx2")]
+    if detect::avx2() && detect::bmi2_popcnt() && bytes.len() >= 64 {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn avx2_parity(bytes: &[u8], parity: &mut bool, pe: &mut u64, at: &mut usize) {
             use crate::x86_arch::*;
             let (qv, bsv) = (_mm256_set1_epi8(b'"' as i8), _mm256_set1_epi8(b'\\' as i8));
@@ -540,16 +540,38 @@ mod simd_min {
                     macro_rules! minify_pair128 {
                         ($v0:expr, $v1:expr) => {{
                             let (r0, r1) = (c512!($v0), c512!($v1));
-                            let (_, in0, _, in1) = crate::json_scan::scan_step_pair128!(r0, r1, prev_esc, prev_in_s, clmul);
+                            let (q0, b0, q1, b1) = (r0.0[2], r0.0[3], r1.0[2], r1.0[3]);
+                            let (in0, in1) = if (b0 | b1 | prev_esc) == 0 {
+                                if (q0 | q1) == 0 {
+                                    (prev_in_s, prev_in_s)
+                                } else {
+                                    let (x0, x1) = (clmul(q0), clmul(q1));
+                                    let s0 = x0 ^ prev_in_s;
+                                    let s1 = x1 ^ ((s0 as i64) >> 63) as u64;
+                                    prev_in_s = (((x0 ^ x1 ^ prev_in_s) as i64) >> 63) as u64;
+                                    (s0, s1)
+                                }
+                            } else {
+                                let tg0 = q0 & !esc_parity_step(b0, &mut prev_esc);
+                                let tg1 = q1 & !esc_parity_step(b1, &mut prev_esc);
+                                let (x0, x1) = (clmul(tg0), clmul(tg1));
+                                let s0 = x0 ^ prev_in_s;
+                                let s1 = x1 ^ ((s0 as i64) >> 63) as u64;
+                                prev_in_s = (((x0 ^ x1 ^ prev_in_s) as i64) >> 63) as u64;
+                                (s0, s1)
+                            };
                             let (k0, k1) = (!(r0.0[0] & !in0), !(r1.0[0] & !in1));
                             if (k0 & k1) == u64::MAX {
                                 _mm512_storeu_si512(dst as _, $v0);
                                 _mm512_storeu_si512(dst.add(64) as _, $v1);
                                 dst = dst.add(128);
-                            } else if (k0 | k1) != 0 {
+                            } else {
                                 let (c0, c1) = (k0.count_ones() as usize, k1.count_ones() as usize);
                                 _mm512_storeu_si512(dst as _, _mm512_maskz_compress_epi8(k0, $v0));
-                                _mm512_storeu_si512(dst.add(c0) as _, _mm512_maskz_compress_epi8(k1, $v1));
+                                _mm512_storeu_si512(
+                                    dst.add(c0) as _,
+                                    _mm512_maskz_compress_epi8(k1, $v1),
+                                );
                                 dst = dst.add(c0 + c1);
                             }
                         }};
@@ -558,11 +580,7 @@ mod simd_min {
                     while at < end128 {
                         let (v0, v1) = (_mm512_loadu_si512(src.add(at) as _), _mm512_loadu_si512(src.add(at + 64) as _));
                         if CHECK_UTF8 {
-                            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                                utf8_ck.feed_ascii();
-                            } else {
-                                utf8_ck.check_pair(v0, v1);
-                            }
+                            let _ = utf8_ck.feed_pair(v0, v1);
                         }
                         minify_pair128!(v0, v1);
                         at += 128;

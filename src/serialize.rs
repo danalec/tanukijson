@@ -3,8 +3,8 @@
 //! Fast SIMD/SWAR JSON string escaping and `std` integer/float byte formatting.
 crate::x86_sse2! {
     use crate::detect;
-    const MODE_AVX2: u8 = 1;
-    const MODE_AVX512: u8 = 2;
+    pub(crate) const MODE_AVX2: u8 = 1;
+    pub(crate) const MODE_AVX512: u8 = 2;
 }
 use crate::dtoa::{
     DIGITS2, F64_BUF_SLACK, to_bcd8, write_f64_bits_raw, write_f64_pair_ptr, write_f64_raw,
@@ -20,9 +20,9 @@ use crate::value::{Arena, Value};
 use alloc::{string::String, vec::Vec};
 pub(crate) const DIGITS2_REF: &[u8; 200] = DIGITS2;
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-const MODE_GENERIC: u8 = 0;
+pub(crate) const MODE_GENERIC: u8 = 0;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-const MODE_NEON: u8 = 3;
+pub(crate) const MODE_NEON: u8 = 3;
 #[inline(always)]
 fn needs_escape_byte(b: u8) -> bool {
     b < 0x20 || b == b'"' || b == b'\\'
@@ -374,12 +374,12 @@ pub(crate) fn escape_seq(b: u8, buf: &mut [u8; 6]) -> &[u8] {
 }
 pub(crate) struct RawBuf<'a> {
     vec: &'a mut Vec<u8>,
-    ptr: *mut u8,
-    end: *mut u8,
+    pub(crate) ptr: *mut u8,
+    pub(crate) end: *mut u8,
 }
 macro_rules! rawbuf_num_writers {
     ($($fn_name:ident($ty:ty, $slack:expr, $ptr_fn:ident)),* $(,)?) => {$(
-        #[inline(always)] fn $fn_name(&mut self, v: $ty) { self.ensure($slack); self.ptr = unsafe { $ptr_fn(self.ptr, v) }; }
+        #[inline(always)] pub(crate) fn $fn_name(&mut self, v: $ty) { self.ensure($slack); self.ptr = unsafe { $ptr_fn(self.ptr, v) }; }
     )*};
 }
 impl<'a> RawBuf<'a> {
@@ -397,7 +397,7 @@ impl<'a> RawBuf<'a> {
     pub(crate) fn with_slack(vec: &'a mut Vec<u8>, need: usize) -> Self {
         let base_len = vec.len();
         if vec.capacity() - base_len < need {
-            vec.reserve(need.saturating_add(128));
+            crate::bpath_prim::vec_reserve_cold(vec, need.saturating_add(128));
         }
         Self {
             ptr: unsafe { vec.as_mut_ptr().add(base_len) },
@@ -419,6 +419,10 @@ impl<'a> RawBuf<'a> {
         self.vec.reserve(need.saturating_add(128));
         self.ptr = unsafe { self.vec.as_mut_ptr().add(written) };
         self.end = unsafe { self.vec.as_mut_ptr().add(self.vec.capacity()) };
+        if (self.end as usize).wrapping_sub(self.ptr as usize) < need {
+            // SAFETY: `Vec::reserve(need + 128)` guarantees `capacity() - written >= need + 128 >= need`.
+            unsafe { core::hint::unreachable_unchecked() };
+        }
     }
     #[inline(always)]
     pub(crate) fn write_byte(&mut self, b: u8) {
@@ -436,12 +440,19 @@ impl<'a> RawBuf<'a> {
             self.ptr = self.ptr.add(s.len());
         }
     }
+    #[inline(always)]
+    pub(crate) fn write_bytes_with_slack(&mut self, s: &[u8], slack: usize) {
+        self.ensure(s.len().saturating_add(slack));
+        unsafe {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr, s.len());
+            self.ptr = self.ptr.add(s.len());
+        }
+    }
     rawbuf_num_writers!(
         write_u64_raw(u64, 24, write_u64_ptr),
-        write_i64_raw(i64, 24, write_i64_ptr)
+        write_i64_raw(i64, 24, write_i64_ptr),
+        write_f64_raw(f64, F64_BUF_SLACK, write_f64_raw)
     );
-    #[cfg(any(feature = "dom", test))]
-    rawbuf_num_writers!(write_f64_raw(f64, F64_BUF_SLACK, write_f64_raw));
     #[inline(always)]
     pub(crate) unsafe fn write_quoted_borrowed<const COLON: bool>(
         &mut self,
@@ -522,14 +533,14 @@ unsafe fn write_bcd8_trimmed(dst: *mut u8, val: u64) -> *mut u8 {
     }
 }
 #[inline(always)]
-unsafe fn write_i64_ptr(dst: *mut u8, n: i64) -> *mut u8 {
+pub(crate) unsafe fn write_i64_ptr(dst: *mut u8, n: i64) -> *mut u8 {
     unsafe {
         *dst = b'-';
         write_u64_ptr(dst.add(usize::from(n < 0)), n.unsigned_abs())
     }
 }
 #[inline(always)]
-unsafe fn write_u64_ptr(dst: *mut u8, n: u64) -> *mut u8 {
+pub(crate) unsafe fn write_u64_ptr(dst: *mut u8, n: u64) -> *mut u8 {
     unsafe {
         if n < 10 {
             *dst = b'0' + n as u8;
@@ -695,9 +706,8 @@ unsafe fn finish_quoted_tail<const COLON: bool, const MODE: u8>(
         finish_quote::<COLON>(out, p);
     }
 }
-#[cfg(feature = "dom")]
 #[inline]
-fn write_comma_nl_indent(out: &mut RawBuf<'_>, need_comma: bool, indent: usize) {
+pub(crate) fn write_comma_nl_indent(out: &mut RawBuf<'_>, need_comma: bool, indent: usize) {
     const SPACES32: [u8; 32] = [b' '; 32];
     let spaces = indent * 2;
     out.ensure(spaces.max(32) + 4);
@@ -743,6 +753,37 @@ fn write_quoted_generic<const COLON: bool, const MODE: u8>(out: &mut RawBuf<'_>,
         }
         finish_quoted_tail::<COLON, MODE>(out, p, &bytes[i..]);
     }
+}
+#[inline(always)]
+pub(crate) unsafe fn write_quoted_runtime<const COLON: bool>(
+    out: &mut RawBuf<'_>,
+    s: &str,
+    mode: u8,
+) {
+    let _ = mode;
+    if s.len() < 16 {
+        unsafe { write_quoted_mode::<COLON, MODE_GENERIC>(out, s) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if mode == MODE_AVX512 {
+        unsafe { x86_esc::write_quoted_avx512::<COLON>(out, s.as_bytes()) };
+        return;
+    }
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if mode == MODE_AVX2 {
+        unsafe { x86_esc::write_quoted_avx2::<COLON>(out, s.as_bytes()) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if mode == MODE_NEON {
+        unsafe { write_quoted_neon::<COLON>(out, s.as_bytes()) };
+        return;
+    }
+    write_quoted_generic::<COLON, MODE_GENERIC>(out, s.as_bytes());
 }
 #[inline(always)]
 pub(crate) unsafe fn write_quoted_mode<const COLON: bool, const MODE: u8>(
@@ -969,35 +1010,119 @@ pub(crate) fn serialize_arena_into_indented<const PRETTY: bool>(
     dispatch_ser!(out, 64, (v: Value, arena: &Arena, strings: &[String], indent: usize), |raw, M| serialize_value_impl::<P, M>(raw, v, arena, strings, indent));
 }
 #[cfg(all(feature = "dom", feature = "std"))]
+#[inline(always)]
+unsafe fn serialize_arena_array_to_writer_mode<
+    const PRETTY: bool,
+    const MODE: u8,
+    W: std::io::Write,
+>(
+    items: &[Value],
+    arena: &Arena,
+    strings: &[String],
+    buf: &mut Vec<u8>,
+    w: &mut W,
+) -> std::io::Result<()> {
+    let mut raw = RawBuf::with_slack(buf, 64 * 1024);
+    raw.write_byte(b'[');
+    for (i, &item) in items.iter().enumerate() {
+        if PRETTY {
+            write_comma_nl_indent(&mut raw, i > 0, 1);
+        } else if i > 0 {
+            raw.write_byte(b',');
+        }
+        unsafe {
+            serialize_value_impl::<PRETTY, MODE>(
+                &mut raw,
+                item,
+                arena,
+                strings,
+                usize::from(PRETTY),
+            )
+        };
+        let cur_len = (raw.ptr as usize) - (raw.vec.as_ptr() as usize);
+        if cur_len >= 64 * 1024 {
+            raw.finish();
+            w.write_all(buf)?;
+            buf.clear();
+            raw = RawBuf::with_slack(buf, 64 * 1024);
+        }
+    }
+    raw.write_bytes_short(if PRETTY { b"\n]" } else { b"]" });
+    raw.finish();
+    w.write_all(buf)
+}
+
+#[cfg(all(feature = "dom", feature = "std"))]
 pub(crate) fn serialize_arena_to_writer<const PRETTY: bool, W: std::io::Write>(
     v: Value,
     arena: &Arena,
     mut w: W,
 ) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut buf = Vec::with_capacity(64 * 1024 + 4096);
     match v {
         Value::Array(idx) => {
             let items = arena.get_array(idx);
             if items.is_empty() {
                 return w.write_all(b"[]");
             }
-            buf.push(b'[');
-            for (i, &item) in items.iter().enumerate() {
-                if PRETTY {
-                    let mut raw = RawBuf::new(&mut buf, 16);
-                    write_comma_nl_indent(&mut raw, i > 0, 1);
-                    raw.finish();
-                } else if i > 0 {
-                    buf.push(b',');
+            let strings = arena.strings();
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if detect::avx512bw()
+                && detect::avx512dq_vl()
+                && detect::bmi2_popcnt()
+                && detect::avx2()
+            {
+                #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt,avx2")]
+                unsafe fn run_512<const P: bool, W: std::io::Write>(
+                    items: &[Value],
+                    arena: &Arena,
+                    strings: &[String],
+                    buf: &mut Vec<u8>,
+                    w: &mut W,
+                ) -> std::io::Result<()> {
+                    unsafe {
+                        serialize_arena_array_to_writer_mode::<P, MODE_AVX512, W>(
+                            items, arena, strings, buf, w,
+                        )
+                    }
                 }
-                serialize_arena_into_indented::<PRETTY>(item, arena, usize::from(PRETTY), &mut buf);
-                if buf.len() >= 64 * 1024 {
-                    w.write_all(&buf)?;
-                    buf.clear();
-                }
+                return unsafe { run_512::<PRETTY, W>(items, arena, strings, &mut buf, &mut w) };
             }
-            buf.extend_from_slice(if PRETTY { b"\n]" } else { b"]" });
-            w.write_all(&buf)
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            if detect::avx2() && detect::bmi2_popcnt() {
+                #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+                unsafe fn run_avx2<const P: bool, W: std::io::Write>(
+                    items: &[Value],
+                    arena: &Arena,
+                    strings: &[String],
+                    buf: &mut Vec<u8>,
+                    w: &mut W,
+                ) -> std::io::Result<()> {
+                    unsafe {
+                        serialize_arena_array_to_writer_mode::<P, MODE_AVX2, W>(
+                            items, arena, strings, buf, w,
+                        )
+                    }
+                }
+                return unsafe { run_avx2::<PRETTY, W>(items, arena, strings, &mut buf, &mut w) };
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                return unsafe {
+                    serialize_arena_array_to_writer_mode::<PRETTY, MODE_NEON, W>(
+                        items, arena, strings, &mut buf, &mut w,
+                    )
+                };
+            }
+            #[allow(unreachable_code)]
+            unsafe {
+                serialize_arena_array_to_writer_mode::<PRETTY, MODE_GENERIC, W>(
+                    items, arena, strings, &mut buf, &mut w,
+                )
+            }
         }
         _ => {
             serialize_arena_into::<PRETTY>(v, arena, &mut buf);
@@ -1030,11 +1155,74 @@ unsafe fn serialize_flat_impl<const MODE: u8>(
                 return;
             }
             out.write_byte(b'[');
-            for (i, &item) in items.iter().enumerate() {
+            let mut i = 0usize;
+            if matches!(
+                items[0],
+                FlatValue::F64(_) | FlatValue::I64(_) | FlatValue::U64(_)
+            ) {
+                out.ensure((items.len().min(64) * 21).saturating_add(96));
+                let (mut p, mut out_end) = (out.ptr, out.end);
+                while i + 1 < items.len() {
+                    let (FlatValue::F64(f0), FlatValue::F64(f1)) = (items[i], items[i + 1]) else {
+                        break;
+                    };
+                    if (out_end as usize).wrapping_sub(p as usize) < 2 * F64_BUF_SLACK + 8 {
+                        out.ptr = p;
+                        out.ensure(((items.len() - i).min(64) * 21).saturating_add(96));
+                        (p, out_end) = (out.ptr, out.end);
+                    }
+                    if i > 0 {
+                        unsafe {
+                            *p = b',';
+                            p = p.add(1);
+                        }
+                    }
+                    p = unsafe { write_f64_pair_ptr(p, f0, f1) };
+                    i += 2;
+                }
+                while i < items.len() {
+                    let (ok, f_val, i_val, u_val, tag) = match items[i] {
+                        FlatValue::F64(f) => (true, f, 0, 0, 0u8),
+                        FlatValue::I64(v) => (true, 0.0, v, 0, 1u8),
+                        FlatValue::U64(v) => (true, 0.0, 0, v, 2u8),
+                        _ => (false, 0.0, 0, 0, 3u8),
+                    };
+                    if !ok {
+                        break;
+                    }
+                    if (out_end as usize).wrapping_sub(p as usize) < F64_BUF_SLACK + 8 {
+                        out.ptr = p;
+                        out.ensure(((items.len() - i).min(64) * 21).saturating_add(48));
+                        (p, out_end) = (out.ptr, out.end);
+                    }
+                    if i > 0 {
+                        unsafe {
+                            *p = b',';
+                            p = p.add(1);
+                        }
+                    }
+                    p = unsafe {
+                        match tag {
+                            0 => write_f64_raw(p, f_val),
+                            1 => write_i64_ptr(p, i_val),
+                            _ => write_u64_ptr(p, u_val),
+                        }
+                    };
+                    i += 1;
+                }
+                if i == items.len() {
+                    unsafe { *p = b']' };
+                    out.ptr = unsafe { p.add(1) };
+                    return;
+                }
+                out.ptr = p;
+            }
+            while i < items.len() {
                 if i > 0 {
                     out.write_byte(b',');
                 }
-                unsafe { serialize_flat_impl::<MODE>(out, item, arena) };
+                unsafe { serialize_flat_impl::<MODE>(out, items[i], arena) };
+                i += 1;
             }
             out.write_byte(b']');
         }
@@ -1060,6 +1248,98 @@ pub(crate) fn serialize_flat_into(v: FlatValue, arena: &FlatArena, out: &mut Vec
     let est = (arena.string_bytes_len() * 2).max(64);
     const PRETTY: bool = false;
     dispatch_ser!(out, est, (v: FlatValue, arena: &FlatArena), |raw, M| serialize_flat_impl::<M>(raw, v, arena));
+}
+pub(crate) fn serialize_flat_array_chunk_into(
+    items: &[FlatValue],
+    arena: &FlatArena,
+    is_first_chunk: bool,
+    is_last_chunk: bool,
+    out: &mut Vec<u8>,
+) {
+    let est = (items.len() * 16).max(64);
+    const PRETTY: bool = false;
+    dispatch_ser!(
+        out,
+        est,
+        (items: &[FlatValue], arena: &FlatArena, is_first_chunk: bool, is_last_chunk: bool),
+        |raw, M| {
+            for (j, &it) in items.iter().enumerate() {
+                raw.write_byte(if is_first_chunk && j == 0 { b'[' } else { b',' });
+                serialize_flat_impl::<M>(raw, it, arena);
+            }
+            if is_last_chunk {
+                raw.write_byte(b']');
+            }
+        }
+    );
+}
+pub(crate) fn serialize_flat_object_chunk_into(
+    ks: &[u32],
+    vs: &[FlatValue],
+    arena: &FlatArena,
+    is_first_chunk: bool,
+    is_last_chunk: bool,
+    out: &mut Vec<u8>,
+) {
+    let est = (ks.len() * 24).max(64);
+    const PRETTY: bool = false;
+    dispatch_ser!(
+        out,
+        est,
+        (ks: &[u32], vs: &[FlatValue], arena: &FlatArena, is_first_chunk: bool, is_last_chunk: bool),
+        |raw, M| {
+            for j in 0..ks.len() {
+                raw.write_byte(if is_first_chunk && j == 0 { b'{' } else { b',' });
+                write_quoted_mode::<true, M>(raw, arena.get_string(ks[j]));
+                serialize_flat_impl::<M>(raw, vs[j], arena);
+            }
+            if is_last_chunk {
+                raw.write_byte(b'}');
+            }
+        }
+    );
+}
+pub(crate) fn serialize_tape_chunk_into(
+    tape: &Tape<'_>,
+    items: &[(usize, usize)],
+    is_object: bool,
+    is_first_chunk: bool,
+    is_last_chunk: bool,
+    out: &mut Vec<u8>,
+) {
+    let est = (items.len() * 24).max(64);
+    let flags =
+        u8::from(is_object) | (u8::from(is_first_chunk) << 1) | (u8::from(is_last_chunk) << 2);
+    const PRETTY: bool = false;
+    dispatch_ser!(
+        out,
+        est,
+        (tape: &Tape<'_>, items: &[(usize, usize)], flags: u8),
+        |raw, M| {
+            let (words, input_bytes, string_buf) =
+                (&tape.words, tape.input.as_bytes(), &tape.string_buf);
+            let is_object = (flags & 1) != 0;
+            let is_first_chunk = (flags & 2) != 0;
+            let is_last_chunk = (flags & 4) != 0;
+            for (j, &(k_or_v, vi)) in items.iter().enumerate() {
+                raw.write_byte(if is_first_chunk && j == 0 {
+                    if is_object { b'{' } else { b'[' }
+                } else {
+                    b','
+                });
+                if is_object {
+                    let _ =
+                        write_tape_str_word::<true, M>(raw, words, k_or_v, input_bytes, string_buf);
+                    let _ = serialize_tape_node::<M>(raw, words, vi, input_bytes, string_buf);
+                } else {
+                    let _ = serialize_tape_node::<M>(raw, words, k_or_v, input_bytes, string_buf);
+                }
+            }
+            if is_last_chunk {
+                raw.write_byte(if is_object { b'}' } else { b']' });
+            }
+        }
+    );
 }
 #[inline(always)]
 unsafe fn write_tape_str_word<const COLON: bool, const MODE: u8>(
@@ -1314,6 +1594,15 @@ pub(crate) fn push_quoted_vec<const COLON: bool>(
 ) {
     let _ = mode;
     let mut raw = RawBuf::with_slack(out, s.len().saturating_add(72));
+    // Short strings (< 16 B) skip AVX2/AVX-512 dispatch entirely to avoid per-key `vzeroupper`.
+    if s.len() < 16 {
+        unsafe { write_quoted_mode::<COLON, MODE_GENERIC>(&mut raw, s) };
+        if trailing_space {
+            raw.write_byte(b' ');
+        }
+        raw.finish();
+        return;
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if mode == MODE_AVX512 {
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt,avx2")]
@@ -1362,7 +1651,7 @@ pub(crate) fn push_quoted_vec<const COLON: bool>(
 pub(crate) fn push_u64_vec(out: &mut Vec<u8>, v: u64) {
     let len = out.len();
     if out.capacity() - len < 24 {
-        out.reserve(128);
+        crate::bpath_prim::vec_reserve_cold(out, 128);
     }
     unsafe {
         let base = out.as_mut_ptr();
@@ -1374,7 +1663,7 @@ pub(crate) fn push_u64_vec(out: &mut Vec<u8>, v: u64) {
 pub(crate) fn push_i64_vec(out: &mut Vec<u8>, v: i64) {
     let len = out.len();
     if out.capacity() - len < 24 {
-        out.reserve(128);
+        crate::bpath_prim::vec_reserve_cold(out, 128);
     }
     unsafe {
         let base = out.as_mut_ptr();
@@ -1386,7 +1675,7 @@ pub(crate) fn push_i64_vec(out: &mut Vec<u8>, v: i64) {
 pub(crate) fn push_f64_vec(out: &mut Vec<u8>, v: f64) {
     let len = out.len();
     if out.capacity() - len < F64_BUF_SLACK {
-        out.reserve(128);
+        crate::bpath_prim::vec_reserve_cold(out, 128);
     }
     unsafe {
         let base = out.as_mut_ptr();
@@ -1400,7 +1689,7 @@ pub(crate) fn push_nl_indent_vec(out: &mut Vec<u8>, need_comma: bool, spaces: us
     let need = spaces.max(32) + 4;
     let len = out.len();
     if out.capacity() - len < need {
-        out.reserve(need.saturating_add(128));
+        crate::bpath_prim::vec_reserve_cold(out, need.saturating_add(128));
     }
     unsafe {
         let base = out.as_mut_ptr();

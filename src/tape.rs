@@ -503,27 +503,14 @@ impl<'a> Tape<'a> {
                 let s = cidx * step;
                 let e = (s + step).min(items.len());
                 let mut part = Vec::with_capacity((e - s) * 24);
-                for (j, &(k_or_v, vi)) in items[s..e].iter().enumerate() {
-                    if s + j == 0 {
-                        part.push(if tag == TAG_OBJECT { b'{' } else { b'[' });
-                    } else {
-                        part.push(b',');
-                    }
-                    if tag == TAG_OBJECT {
-                        let key_str = self.resolve_str_at(k_or_v).map_or("", |(k, _)| k);
-                        let mut raw = crate::serialize::RawBuf::new(&mut part, key_str.len() + 8);
-                        unsafe {
-                            crate::serialize::write_quoted_mode::<true, 0>(&mut raw, key_str)
-                        };
-                        raw.finish();
-                        crate::serialize::serialize_tape_into(self, vi, &mut part);
-                    } else {
-                        crate::serialize::serialize_tape_into(self, k_or_v, &mut part);
-                    }
-                }
-                if e == items.len() {
-                    part.push(if tag == TAG_OBJECT { b'}' } else { b']' });
-                }
+                crate::serialize::serialize_tape_chunk_into(
+                    self,
+                    &items[s..e],
+                    tag == TAG_OBJECT,
+                    s == 0,
+                    e == items.len(),
+                    &mut part,
+                );
                 part
             },
         );
@@ -791,11 +778,8 @@ impl<'t, 'a> Iterator for TapeObjectIter<'t, 'a> {
     }
 }
 pub fn parse_tape<'a>(input: &'a str) -> Result<Tape<'a>, JsonParseError> {
-    let (mut scratch, mut tape) = (
-        ParserScratch::for_tokens(input.len()),
-        Tape::with_capacity(input.len() / 6, 64),
-    );
-    parse_tape_into(input, &mut scratch, &mut tape)?;
+    let mut tape = Tape::with_capacity(input.len() / 6, 0);
+    crate::pool::with_tls_scratch(|scratch| parse_tape_into(input, scratch, &mut tape))?;
     Ok(tape)
 }
 /// Validate UTF-8 if needed (`!TRUST_UTF8` via `index.has_non_ascii`) and parse raw JSON `bytes` into `tape`.
@@ -959,12 +943,12 @@ fn parse_tape_pre_scanned<'a, const _TRUST_UTF8: bool>(
     res
 }
 #[inline(always)]
-pub(crate) fn for_each_ndjson_window<'a>(
-    input: &'a str,
+pub(crate) fn for_each_ndjson_window_bytes<'a>(
+    bytes: &'a [u8],
     window_bytes: usize,
-    mut f: impl FnMut(&'a str) -> Result<bool, JsonParseError>,
+    mut f: impl FnMut(&'a [u8]) -> Result<bool, JsonParseError>,
 ) -> Result<(), JsonParseError> {
-    let (bytes, mut off) = (input.as_bytes(), 0usize);
+    let mut off = 0usize;
     while off < bytes.len() {
         let approx_end = (off + window_bytes).min(bytes.len());
         let win_end = if approx_end < bytes.len() {
@@ -973,13 +957,45 @@ pub(crate) fn for_each_ndjson_window<'a>(
         } else {
             bytes.len()
         };
-        let window = &input[off..win_end];
+        let window = &bytes[off..win_end];
         off = win_end;
         if !f(window)? {
             return Ok(());
         }
     }
     Ok(())
+}
+#[inline(always)]
+fn run_ndjson_tape_window<'a, const CHECK_UTF8: bool, F: FnMut(&Tape<'a>)>(
+    win_bytes: &'a [u8],
+    scratch: &mut ParserScratch,
+    tape: &mut Tape<'a>,
+    on_doc: &mut F,
+) -> Result<bool, JsonParseError> {
+    crate::index_parser::check_doc_bytes(win_bytes)?;
+    let window = if CHECK_UTF8 {
+        json_scan::scan_tokens_only_bytes_into(win_bytes, &mut scratch.index);
+        if scratch.index.end_in_string {
+            return Err(error_at_static(win_bytes, 0, "Unterminated string"));
+        }
+        scratch.index.ensure_utf8_valid(win_bytes)?
+    } else {
+        json_scan::scan_tokens_only_into(win_bytes, &mut scratch.index);
+        if scratch.index.end_in_string {
+            return Err(error_at_static(win_bytes, 0, "Unterminated string"));
+        }
+        // SAFETY: caller passed pre-validated `&str` split at ASCII newlines.
+        unsafe { core::str::from_utf8_unchecked(win_bytes) }
+    };
+    if scratch.index.tokens.is_empty() {
+        return Ok(true);
+    }
+    tape.input = window;
+    tape.words
+        .reserve(scratch.index.tokens.len().saturating_add(32));
+    let mut tok_ptr = scratch.index.tokens.as_ptr();
+    dispatch_tape::<false, F>(win_bytes, &scratch.index, tape, &mut tok_ptr, on_doc)?;
+    Ok(true)
 }
 /// Stream all NDJSON documents in `input` using batched Stage-1 SIMD scanning per ~64 KiB window.
 pub fn for_each_ndjson_tape_batch<'a, F: FnMut(&Tape<'a>)>(
@@ -988,21 +1004,20 @@ pub fn for_each_ndjson_tape_batch<'a, F: FnMut(&Tape<'a>)>(
     tape: &mut Tape<'a>,
     mut on_doc: F,
 ) -> Result<(), JsonParseError> {
-    for_each_ndjson_window(input, 64 * 1024, |window| {
-        let win_bytes = crate::index_parser::check_doc_len(window)?;
-        json_scan::scan_tokens_only_into(win_bytes, &mut scratch.index);
-        if scratch.index.end_in_string {
-            return Err(error_at_static(win_bytes, 0, "Unterminated string"));
-        }
-        if scratch.index.tokens.is_empty() {
-            return Ok(true);
-        }
-        tape.input = window;
-        tape.words
-            .reserve(scratch.index.tokens.len().saturating_add(32));
-        let mut tok_ptr = scratch.index.tokens.as_ptr();
-        dispatch_tape::<false, F>(win_bytes, &scratch.index, tape, &mut tok_ptr, &mut on_doc)?;
-        Ok(true)
+    for_each_ndjson_window_bytes(input.as_bytes(), 64 * 1024, |win_bytes| {
+        run_ndjson_tape_window::<false, F>(win_bytes, scratch, tape, &mut on_doc)
+    })
+}
+/// Stream all NDJSON documents in raw UTF-8 `bytes` with fused Stage-1 SIMD UTF-8 validation per
+/// ~64 KiB window, avoiding a separate whole-buffer UTF-8 pre-pass.
+pub fn for_each_ndjson_tape_batch_bytes<'a, F: FnMut(&Tape<'a>)>(
+    bytes: &'a [u8],
+    scratch: &mut ParserScratch,
+    tape: &mut Tape<'a>,
+    mut on_doc: F,
+) -> Result<(), JsonParseError> {
+    for_each_ndjson_window_bytes(bytes, 64 * 1024, |win_bytes| {
+        run_ndjson_tape_window::<true, F>(win_bytes, scratch, tape, &mut on_doc)
     })
 }
 /// Process NDJSON lines in `input` across parallel newline-aligned chunks using [`crate::pool::global_pool`].
@@ -1536,7 +1551,7 @@ impl FlatArena {
         pub fn num_objects(&self) -> usize => self.objects.len();
         pub(crate) fn string_bytes_len(&self) -> usize => self.string_bytes.len();
         #[inline] pub fn get_object(&self, obj_idx: u32) -> (&[u32], &[FlatValue]) => self.object_entries(obj_idx);
-        #[inline] pub fn intern_str(&mut self, s: &str) -> u32 => self.intern_key_seeded(s.as_bytes(), process_seeds()).0;
+        #[inline] pub fn intern_str(&mut self, s: &str) -> u32 => self.intern_key_seeded_mode::<false>(s.as_bytes(), process_seeds()).0;
         #[inline] pub fn object_get(&self, obj_idx: u32, key: &str) -> Option<FlatValue> => self.object_get_hash(obj_idx, hash_bytes_seeded(key.as_bytes(), process_seeds()), key.as_bytes());
         #[inline] pub fn object_get_known(&self, obj_idx: u32, key: &KnownKey<'_>) -> Option<FlatValue> => self.object_get_hash(obj_idx, key.hash(), key.as_str().as_bytes());
     );
@@ -1578,8 +1593,8 @@ impl FlatArena {
             self.string_spans.len() as u32,
             self.string_bytes.len() as u32,
         );
-        self.string_bytes.extend_from_slice(raw);
-        self.string_spans.push((start, raw.len() as u32));
+        crate::bpath_prim::fast_extend_bytes(&mut self.string_bytes, raw);
+        crate::bpath_prim::fast_push(&mut self.string_spans, (start, raw.len() as u32));
         idx
     }
     #[inline(always)]
@@ -1591,8 +1606,12 @@ impl FlatArena {
         })
     }
     #[inline(always)]
-    fn intern_key_seeded(&mut self, key: &[u8], seeds: (u64, u64)) -> (u32, bool) {
-        let hash = hash_bytes_seeded(key, seeds);
+    fn intern_key_seeded_mode<const AES: bool>(
+        &mut self,
+        key: &[u8],
+        seeds: (u64, u64),
+    ) -> (u32, bool) {
+        let hash = crate::intern::hash_bytes_seeded_mode::<AES>(key, seeds);
         let next_idx = self.string_spans.len();
         let (spans, sb) = (&self.string_spans, &self.string_bytes);
         let (idx, existed) = self.key_index.intern_with(hash, key, next_idx, |i| {
@@ -1644,13 +1663,13 @@ impl FlatArena {
                     let s = cidx * step;
                     let e = (s + step).min(items.len());
                     let mut part = Vec::with_capacity((e - s) * 16);
-                    for (j, &it) in items[s..e].iter().enumerate() {
-                        part.push(if s + j == 0 { b'[' } else { b',' });
-                        crate::serialize::serialize_flat_into(it, self, &mut part);
-                    }
-                    if e == items.len() {
-                        part.push(b']');
-                    }
+                    crate::serialize::serialize_flat_array_chunk_into(
+                        &items[s..e],
+                        self,
+                        s == 0,
+                        e == items.len(),
+                        &mut part,
+                    );
                     part
                 })
             }
@@ -1660,17 +1679,14 @@ impl FlatArena {
                     let s = cidx * step;
                     let e = (s + step).min(ks.len());
                     let mut part = Vec::with_capacity((e - s) * 24);
-                    for j in 0..(e - s) {
-                        part.push(if s + j == 0 { b'{' } else { b',' });
-                        let key_s = self.get_string(ks[s + j]);
-                        let mut raw = crate::serialize::RawBuf::new(&mut part, key_s.len() + 8);
-                        unsafe { crate::serialize::write_quoted_mode::<true, 0>(&mut raw, key_s) };
-                        raw.finish();
-                        crate::serialize::serialize_flat_into(vs[s + j], self, &mut part);
-                    }
-                    if e == ks.len() {
-                        part.push(b'}');
-                    }
+                    crate::serialize::serialize_flat_object_chunk_into(
+                        &ks[s..e],
+                        &vs[s..e],
+                        self,
+                        s == 0,
+                        e == ks.len(),
+                        &mut part,
+                    );
                     part
                 })
             }
@@ -1855,7 +1871,11 @@ pub(crate) fn with_scratch_tape_bytes<R>(
 macro_rules! def_tape_walker {
     ($fn_name:ident, $Arena:ty, $Val:ty, $null:expr, $bool:expr, $i64:expr, $u64:expr, $f64:expr, $str:expr, $arr:expr, $obj:expr) => {
         #[inline]
-        fn $fn_name(tape: &Tape<'_>, idx: usize, arena: &mut $Arena) -> ($Val, usize) {
+        fn $fn_name<const AES: bool>(
+            tape: &Tape<'_>,
+            idx: usize,
+            arena: &mut $Arena,
+        ) -> ($Val, usize) {
             let w = unsafe { *tape.words.get_unchecked(idx) };
             match w >> 60 {
                 $crate::tape::TAG_NULL => ($null, idx + 1),
@@ -1898,7 +1918,7 @@ def_tape_walker!(
         a.0.array_elems.resize(start + len, FlatValue::Null);
         let mut i = 0usize;
         while c < end {
-            let (v, nxt) = tape_to_flat_seeded(t, c, a);
+            let (v, nxt) = tape_to_flat_seeded::<AES>(t, c, a);
             c = nxt;
             a.0.array_elems[start + i] = v;
             i += 1;
@@ -1907,7 +1927,7 @@ def_tape_walker!(
             a.0.array_elems.truncate(start + i);
         }
         let arr_idx = a.0.arrays.len() as u32;
-        a.0.arrays.push((start as u32, i as u32));
+        crate::bpath_prim::fast_push(&mut a.0.arrays, (start as u32, i as u32));
         FlatValue::Array(arr_idx)
     },
     |a: &mut (FlatArena, (u64, u64)), t: &Tape<'_>, mut c: usize, end: usize, count: usize| {
@@ -1925,7 +1945,7 @@ def_tape_walker!(
             let Some((k, vi)) = t.resolve_str_at(c) else {
                 break;
             };
-            let (kid, existed) = a.0.intern_key_seeded(k.as_bytes(), a.1);
+            let (kid, existed) = a.0.intern_key_seeded_mode::<AES>(k.as_bytes(), a.1);
             if use_stamp {
                 if a.0.dedup_seen.mark_and_check(kid as usize, epoch) {
                     dup_cand = true;
@@ -1935,7 +1955,7 @@ def_tape_walker!(
                 dup_cand |= existed && (obj_bloom & bit) != 0;
                 obj_bloom |= bit;
             }
-            let (v, nxt) = tape_to_flat_seeded(t, vi, a);
+            let (v, nxt) = tape_to_flat_seeded::<AES>(t, vi, a);
             a.0.entry_keys[start + i] = kid;
             a.0.entry_vals[start + i] = v;
             i += 1;
@@ -1951,10 +1971,34 @@ def_tape_walker!(
             a.0.dedup_object_in_place(start, i)
         };
         let obj_idx = a.0.objects.len() as u32;
-        a.0.objects.push((start as u32, out_n as u32));
+        crate::bpath_prim::fast_push(&mut a.0.objects, (start as u32, out_n as u32));
         FlatValue::Object(obj_idx)
     }
 );
+
+fn run_tape_to_flat(tape: &Tape<'_>, ctx: &mut (FlatArena, (u64, u64))) -> FlatValue {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    {
+        if crate::detect::bmi2_popcnt() && crate::detect::aes() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt,aes")]
+            unsafe fn run_bmi_aes(tape: &Tape<'_>, ctx: &mut (FlatArena, (u64, u64))) -> FlatValue {
+                tape_to_flat_seeded::<true>(tape, 0, ctx).0
+            }
+            return unsafe { run_bmi_aes(tape, ctx) };
+        }
+        if crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+            unsafe fn run_bmi(tape: &Tape<'_>, ctx: &mut (FlatArena, (u64, u64))) -> FlatValue {
+                tape_to_flat_seeded::<false>(tape, 0, ctx).0
+            }
+            return unsafe { run_bmi(tape, ctx) };
+        }
+    }
+    tape_to_flat_seeded::<false>(tape, 0, ctx).0
+}
 pub fn parse_flat(input: &str) -> Result<FlatArena, JsonParseError> {
     let mut flat = FlatArena::new();
     crate::pool::with_tls_scratch(|scratch| parse_flat_into(input, scratch, &mut flat))?;
@@ -1968,7 +2012,7 @@ pub fn parse_flat_into(
     with_scratch_tape(input, scratch, |tape| {
         arena.prepare_for_tokens(tape.words.len(), input.len());
         let mut ctx = (core::mem::take(arena), process_seeds());
-        ctx.0.root = tape_to_flat_seeded(tape, 0, &mut ctx).0;
+        ctx.0.root = run_tape_to_flat(tape, &mut ctx);
         *arena = ctx.0;
     })
 }
@@ -1981,7 +2025,7 @@ pub fn parse_flat_bytes_into(
     with_scratch_tape_bytes(bytes, scratch, |tape| {
         arena.prepare_for_tokens(tape.words.len(), bytes.len());
         let mut ctx = (core::mem::take(arena), process_seeds());
-        ctx.0.root = tape_to_flat_seeded(tape, 0, &mut ctx).0;
+        ctx.0.root = run_tape_to_flat(tape, &mut ctx);
         *arena = ctx.0;
     })
 }
@@ -2221,6 +2265,34 @@ mod tests {
             for_each_ndjson_tape_batch("{\"a\":1}\n{\"a\":}\n", &mut sc, &mut tape, |_| {})
                 .is_err()
         );
+
+        let mut u_nd = Vec::new();
+        for i in 0..1_200usize {
+            u_nd.extend_from_slice(
+                format!(
+                    r#"{{"id":{i},"txt":"日本語😀_{i}","pad":"abcdefghijklmnopqrstuvwxyz012345"}}"#
+                )
+                .as_bytes(),
+            );
+            u_nd.push(if i % 3 == 0 { b'\r' } else { b'\n' });
+            if i % 3 == 0 {
+                u_nd.push(b'\n');
+            }
+        }
+        let mut b_count = 0usize;
+        let mut b_sum = 0u64;
+        for_each_ndjson_tape_batch_bytes(&u_nd, &mut sc, &mut tape, |tp| {
+            b_sum += tp.root().get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            b_count += 1;
+        })
+        .unwrap();
+        assert_eq!((b_count, b_sum), (1_200, (0..1_200u64).sum()));
+        assert!(
+            for_each_ndjson_tape_batch_bytes(b"   \n\x80\n", &mut sc, &mut tape, |_| {}).is_err()
+        );
+        let mut bad_tail = u_nd.clone();
+        bad_tail.extend_from_slice(b"{\"id\":0,\"bad\":\"\xFF\"}\n");
+        assert!(for_each_ndjson_tape_batch_bytes(&bad_tail, &mut sc, &mut tape, |_| {}).is_err());
     }
     #[test]
     fn tape_numeric_array_fast_loop_and_consecutive_unicode_escapes() {

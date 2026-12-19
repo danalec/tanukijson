@@ -53,6 +53,24 @@ impl DictL1Slot {
     }
 }
 
+#[inline(always)]
+fn slice_contains_fast(hay: &[u8], needle: &[u8], n0: u8) -> bool {
+    let nlen = needle.len();
+    let mut pos = 0usize;
+    while pos + nlen <= hay.len() {
+        let Some(rel) = crate::tesla::prefilter::memchr_byte(&hay[pos..hay.len() - nlen + 1], n0)
+        else {
+            return false;
+        };
+        let hit = pos + rel;
+        if &hay[hit..hit + nlen] == needle {
+            return true;
+        }
+        pos = hit + 1;
+    }
+    false
+}
+
 /// Compact row selection bitmask (`1` bit per row).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectionMask {
@@ -108,6 +126,21 @@ impl SelectionMask {
     }
     #[inline]
     pub fn count_ones(&self) -> usize {
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        if self.words.len() >= 4 && crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+            unsafe fn fast(words: &[u64]) -> usize {
+                let mut acc = 0usize;
+                for &w in words {
+                    acc += w.count_ones() as usize;
+                }
+                acc
+            }
+            return unsafe { fast(&self.words) };
+        }
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
     #[inline]
@@ -226,15 +259,20 @@ impl DictCodes {
     pub fn get_usize(&self, row: usize) -> usize {
         self.get_u16(row) as usize
     }
+    #[cold]
+    #[inline(never)]
+    fn widen_and_set(&mut self, row: usize, code: u16) {
+        if let Self::U8(v) = self {
+            let mut w: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
+            w[row] = code;
+            *self = Self::U16(w);
+        }
+    }
     #[inline(always)]
     pub fn set(&mut self, row: usize, code: u16) {
         match self {
             Self::U8(v) if code <= u16::from(u8::MAX) => v[row] = code as u8,
-            Self::U8(v) => {
-                let mut w: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
-                w[row] = code;
-                *self = Self::U16(w);
-            }
+            Self::U8(_) => self.widen_and_set(row, code),
             Self::U16(v) => v[row] = code,
         }
     }
@@ -430,8 +468,8 @@ macro_rules! def_batch_sum_int {
             if let ColumnData::$var(vals) = &self.cols[col] {
                 let (vals, valid) = (&vals[..self.len], &self.validity[col]);
                 return crate::dispatch_arch! {
-                    avx512f(vals.len() >= 8) => unsafe { $s512(vals, valid, sel) },
-                    avx2(vals.len() >= 4) => unsafe { $s256(vals, valid, sel) },
+                    avx512f(vals.len() >= 8 && crate::detect::bmi2_popcnt()) => unsafe { $s512(vals, valid, sel) },
+                    avx2(vals.len() >= 4 && crate::detect::bmi2_popcnt()) => unsafe { $s256(vals, valid, sel) },
                     scalar => scalar_sum_int(vals, valid, sel, $zero, $add),
                 };
             }
@@ -453,7 +491,7 @@ macro_rules! def_batch_minmax_int {
             if let ColumnData::$var(vals) = &self.cols[col] {
                 let (vals, valid) = (&vals[..self.len], &self.validity[col]);
                 return crate::dispatch_arch! {
-                    avx512f(vals.len() >= 8) => unsafe { $s512(vals, valid, sel) },
+                    avx512f(vals.len() >= 8 && crate::detect::bmi2_popcnt()) => unsafe { $s512(vals, valid, sel) },
                     scalar => scalar_minmax_ord(vals, valid, sel),
                 };
             }
@@ -477,8 +515,8 @@ macro_rules! def_filter_cmp_ops {
             if let Some(vals) = self.$slice(col) {
                 let valid = &self.validity[col];
                 crate::dispatch_arch! {
-                    avx512f(vals.len() >= 8) => unsafe { $s512::<$op>(vals, valid, t, sel) },
-                    avx2(vals.len() >= 4) => unsafe { $s256::<$op>(vals, valid, t, sel) },
+                    avx512f(vals.len() >= 8 && crate::detect::bmi2_popcnt()) => unsafe { $s512::<$op>(vals, valid, t, sel) },
+                    avx2(vals.len() >= 4 && crate::detect::bmi2_popcnt()) => unsafe { $s256::<$op>(vals, valid, t, sel) },
                     scalar => scalar_num_cmp(vals, valid, sel, |v| eval_ord::<$ty, $op>(v, t)),
                 }
                 return;
@@ -494,8 +532,8 @@ macro_rules! def_filter_between_ops {
             if let Some(vals) = self.$slice(col) {
                 let valid = &self.validity[col];
                 crate::dispatch_arch! {
-                    avx512f(vals.len() >= 8) => unsafe { $s512(vals, valid, lo, hi, sel) },
-                    avx2(vals.len() >= 4) => unsafe { $s256(vals, valid, lo, hi, sel) },
+                    avx512f(vals.len() >= 8 && crate::detect::bmi2_popcnt()) => unsafe { $s512(vals, valid, lo, hi, sel) },
+                    avx2(vals.len() >= 4 && crate::detect::bmi2_popcnt()) => unsafe { $s256(vals, valid, lo, hi, sel) },
                     scalar => scalar_num_cmp(vals, valid, sel, |v| v >= lo && v <= hi),
                 }
                 return;
@@ -676,6 +714,15 @@ impl ColumnBatch {
         self.validity[col][row >> 6] |= 1u64 << (row & 63);
     }
 
+    #[inline]
+    pub(crate) fn clear_row_validity(&mut self, row: usize) {
+        let wi = row >> 6;
+        let mask = !(1u64 << (row & 63));
+        for v in &mut self.validity {
+            v[wi] &= mask;
+        }
+    }
+
     def_batch_setters!(set_u64(u64, U64), set_i64(i64, I64), set_f64(f64, F64));
     #[inline(always)]
     pub(crate) fn set_bool_unmarked(&mut self, col: usize, row: usize, val: bool) {
@@ -765,7 +812,7 @@ impl ColumnBatch {
     pub(crate) fn set_raw_str_unmarked(&mut self, col: usize, row: usize, val: &[u8]) -> bool {
         if let ColumnData::RawStr { spans, bytes } = &mut self.cols[col] {
             let start = bytes.len() as u32;
-            bytes.extend_from_slice(val);
+            crate::bpath_prim::fast_extend_bytes(bytes, val);
             spans[row] = (start, bytes.len() as u32);
             true
         } else {
@@ -1019,17 +1066,135 @@ impl ColumnBatch {
                 }
             }
             ColumnData::DictStr { codes, dict, .. } => {
-                let hits: Vec<bool> = dict.iter().map(|s| mask.matches(s.as_bytes())).collect();
+                if dict.len() <= 256 {
+                    let mut hit_bits = [0u64; 4];
+                    for (ci, s) in dict.iter().enumerate() {
+                        if mask.matches(s.as_bytes()) {
+                            hit_bits[ci >> 6] |= 1u64 << (ci & 63);
+                        }
+                    }
+                    for (wi, (sw, &vw)) in sel.words[..nw].iter_mut().zip(&valid[..nw]).enumerate()
+                    {
+                        let (mut cur, mut kept) = (*sw & vw, 0u64);
+                        while cur != 0 {
+                            let bi = cur.trailing_zeros() as usize;
+                            cur &= cur.wrapping_sub(1);
+                            let c = codes.get_usize((wi << 6) + bi);
+                            if c < dict.len() && ((hit_bits[c >> 6] >> (c & 63)) & 1) != 0 {
+                                kept |= 1u64 << bi;
+                            }
+                        }
+                        *sw = kept;
+                    }
+                } else {
+                    let hits: Vec<bool> = dict.iter().map(|s| mask.matches(s.as_bytes())).collect();
+                    for (wi, (sw, &vw)) in sel.words[..nw].iter_mut().zip(&valid[..nw]).enumerate()
+                    {
+                        let (mut cur, mut kept) = (*sw & vw, 0u64);
+                        while cur != 0 {
+                            let bi = cur.trailing_zeros() as usize;
+                            cur &= cur.wrapping_sub(1);
+                            if hits
+                                .get(codes.get_usize((wi << 6) + bi))
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                kept |= 1u64 << bi;
+                            }
+                        }
+                        *sw = kept;
+                    }
+                }
+            }
+            _ => sel.reset_none(self.len),
+        }
+    }
+
+    pub fn filter_str_eq(&self, col: usize, needle: &str, sel: &mut SelectionMask) {
+        match &self.cols[col] {
+            ColumnData::DictStr { .. } => self.filter_dict_eq(col, needle, sel),
+            ColumnData::RawStr { spans, bytes } => {
+                let valid = &self.validity[col];
+                let nw = sel.words.len().min(valid.len()).min(self.len.div_ceil(64));
+                let nb = needle.as_bytes();
                 for (wi, (sw, &vw)) in sel.words[..nw].iter_mut().zip(&valid[..nw]).enumerate() {
                     let (mut cur, mut kept) = (*sw & vw, 0u64);
                     while cur != 0 {
                         let bi = cur.trailing_zeros() as usize;
                         cur &= cur.wrapping_sub(1);
-                        if hits
-                            .get(codes.get_usize((wi << 6) + bi))
-                            .copied()
-                            .unwrap_or(false)
-                        {
+                        let (s, e) = spans[(wi << 6) + bi];
+                        if &bytes[s as usize..e as usize] == nb {
+                            kept |= 1u64 << bi;
+                        }
+                    }
+                    *sw = kept;
+                }
+            }
+            _ => sel.reset_none(self.len),
+        }
+    }
+
+    pub fn filter_str_contains(&self, col: usize, needle: &str, sel: &mut SelectionMask) {
+        if needle.is_empty() {
+            sel.and_words(&self.validity[col]);
+            return;
+        }
+        let valid = &self.validity[col];
+        let nw = sel.words.len().min(valid.len()).min(self.len.div_ceil(64));
+        match &self.cols[col] {
+            ColumnData::DictStr { codes, dict, .. } => {
+                if dict.len() <= 256 {
+                    let mut hit_bits = [0u64; 4];
+                    for (ci, s) in dict.iter().enumerate() {
+                        if s.contains(needle) {
+                            hit_bits[ci >> 6] |= 1u64 << (ci & 63);
+                        }
+                    }
+                    for (wi, (sw, &vw)) in sel.words[..nw].iter_mut().zip(&valid[..nw]).enumerate()
+                    {
+                        let (mut cur, mut kept) = (*sw & vw, 0u64);
+                        while cur != 0 {
+                            let bi = cur.trailing_zeros() as usize;
+                            cur &= cur.wrapping_sub(1);
+                            let c = codes.get_usize((wi << 6) + bi);
+                            if c < dict.len() && ((hit_bits[c >> 6] >> (c & 63)) & 1) != 0 {
+                                kept |= 1u64 << bi;
+                            }
+                        }
+                        *sw = kept;
+                    }
+                } else {
+                    let hits: Vec<bool> = dict.iter().map(|s| s.contains(needle)).collect();
+                    for (wi, (sw, &vw)) in sel.words[..nw].iter_mut().zip(&valid[..nw]).enumerate()
+                    {
+                        let (mut cur, mut kept) = (*sw & vw, 0u64);
+                        while cur != 0 {
+                            let bi = cur.trailing_zeros() as usize;
+                            cur &= cur.wrapping_sub(1);
+                            if hits
+                                .get(codes.get_usize((wi << 6) + bi))
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                kept |= 1u64 << bi;
+                            }
+                        }
+                        *sw = kept;
+                    }
+                }
+            }
+            ColumnData::RawStr { spans, bytes } => {
+                let nb = needle.as_bytes();
+                let n0 = nb[0];
+                let nlen = nb.len();
+                for (wi, (sw, &vw)) in sel.words[..nw].iter_mut().zip(&valid[..nw]).enumerate() {
+                    let (mut cur, mut kept) = (*sw & vw, 0u64);
+                    while cur != 0 {
+                        let bi = cur.trailing_zeros() as usize;
+                        cur &= cur.wrapping_sub(1);
+                        let (s, e) = spans[(wi << 6) + bi];
+                        let hay = &bytes[s as usize..e as usize];
+                        if hay.len() >= nlen && slice_contains_fast(hay, nb, n0) {
                             kept |= 1u64 << bi;
                         }
                     }
@@ -1087,8 +1252,8 @@ impl ColumnBatch {
         if let ColumnData::F64(vals) = &self.cols[col] {
             let (vals, valid) = (&vals[..self.len], &self.validity[col]);
             return crate::dispatch_arch! {
-                avx512f(vals.len() >= 8) => unsafe { simd_sum_f64_avx512(vals, valid, sel) },
-                avx2(vals.len() >= 4) => unsafe { simd_sum_f64_avx2(vals, valid, sel) },
+                avx512f(vals.len() >= 8 && crate::detect::bmi2_popcnt()) => unsafe { simd_sum_f64_avx512(vals, valid, sel) },
+                avx2(vals.len() >= 4 && crate::detect::bmi2_popcnt()) => unsafe { simd_sum_f64_avx2(vals, valid, sel) },
                 scalar => scalar_sum_f64(vals, valid, sel),
             };
         }
@@ -1124,7 +1289,7 @@ impl ColumnBatch {
         if let ColumnData::F64(vals) = &self.cols[col] {
             let (vals, valid) = (&vals[..self.len], &self.validity[col]);
             return crate::dispatch_arch! {
-                avx512f(vals.len() >= 8) => unsafe { simd_minmax_f64_avx512(vals, valid, sel) },
+                avx512f(vals.len() >= 8 && crate::detect::bmi2_popcnt()) => unsafe { simd_minmax_f64_avx512(vals, valid, sel) },
                 scalar => scalar_minmax_f64(vals, valid, sel),
             };
         }
@@ -1470,6 +1635,39 @@ fn accumulate_dict_codes(
     n_rows: usize,
     local: &mut [(i64, usize)],
 ) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if crate::detect::bmi2_popcnt() {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn fast(
+            codes: &DictCodes,
+            sel_words: &[u64],
+            g_valid: &[u64],
+            v_valid: Option<&[u64]>,
+            raw_vals: Option<&[i64]>,
+            n_rows: usize,
+            local: &mut [(i64, usize)],
+        ) {
+            accumulate_dict_codes_core(codes, sel_words, g_valid, v_valid, raw_vals, n_rows, local);
+        }
+        unsafe { fast(codes, sel_words, g_valid, v_valid, raw_vals, n_rows, local) };
+        return;
+    }
+    accumulate_dict_codes_core(codes, sel_words, g_valid, v_valid, raw_vals, n_rows, local);
+}
+
+#[inline(always)]
+fn accumulate_dict_codes_core(
+    codes: &DictCodes,
+    sel_words: &[u64],
+    g_valid: &[u64],
+    v_valid: Option<&[u64]>,
+    raw_vals: Option<&[i64]>,
+    n_rows: usize,
+    local: &mut [(i64, usize)],
+) {
     let nw = n_rows
         .div_ceil(64)
         .min(sel_words.len())
@@ -1631,6 +1829,8 @@ pub struct DictGroupAcc {
     keys: Vec<String>,
     counts: Vec<usize>,
     sums: Vec<i64>,
+    scratch_map: Vec<usize>,
+    scratch_local: Vec<(i64, usize)>,
 }
 
 impl DictGroupAcc {
@@ -1639,19 +1839,19 @@ impl DictGroupAcc {
     }
 
     #[inline]
-    fn map_batch_dict(&mut self, dict: &[String], scratch_map: &mut Vec<usize>) {
-        scratch_map.clear();
-        scratch_map.reserve(dict.len());
+    fn map_batch_dict(&mut self, dict: &[String]) {
+        self.scratch_map.clear();
+        self.scratch_map.reserve(dict.len());
         for d in dict {
             if let Some(&gid) = self.key_to_id.get(d.as_str()) {
-                scratch_map.push(gid);
+                self.scratch_map.push(gid);
             } else {
                 let gid = self.keys.len();
                 self.keys.push(d.clone());
                 self.counts.push(0);
                 self.sums.push(0);
                 self.key_to_id.insert(d.clone(), gid);
-                scratch_map.push(gid);
+                self.scratch_map.push(gid);
             }
         }
     }
@@ -1670,13 +1870,19 @@ impl DictGroupAcc {
         if n_rows == 0 || dict.is_empty() {
             return;
         }
-        let mut map = Vec::new();
-        self.map_batch_dict(dict, &mut map);
-        let mut local = vec![(0i64, 0usize); dict.len()];
+        self.map_batch_dict(dict);
+        self.scratch_local.clear();
+        self.scratch_local.resize(dict.len(), (0i64, 0usize));
         accumulate_dict_codes(
-            codes, sel_words, g_valid, v_valid, raw_vals, n_rows, &mut local,
+            codes,
+            sel_words,
+            g_valid,
+            v_valid,
+            raw_vals,
+            n_rows,
+            &mut self.scratch_local,
         );
-        for (gid, (s, c)) in map.into_iter().zip(local) {
+        for (&gid, &(s, c)) in self.scratch_map.iter().zip(&self.scratch_local) {
             self.sums[gid] = self.sums[gid].wrapping_add(s);
             self.counts[gid] += c;
         }
@@ -1876,7 +2082,7 @@ crate::x86_sse2! {
 
     macro_rules! def_avx2_cmp_fns {
         ($fn_cmp:ident, $fn_btw:ident, $ty:ty, $setup1:expr, $step1:expr, $setup2:expr, $step2:expr) => {
-            #[target_feature(enable = "avx2")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             unsafe fn $fn_cmp<const OP: u8>(vals: &[$ty], valid: &[u64], thr: $ty, sel: &mut SelectionMask) {
                 use crate::x86_arch::*;
                 unsafe {
@@ -1884,7 +2090,7 @@ crate::x86_sse2! {
                     def_x86_cmp_word_loop!(vals, valid, sel, 4, |p| $step1(p, st), |v| eval_ord::<$ty, OP>(v, thr));
                 }
             }
-            #[target_feature(enable = "avx2")]
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             unsafe fn $fn_btw(vals: &[$ty], valid: &[u64], lo: $ty, hi: $ty, sel: &mut SelectionMask) {
                 use crate::x86_arch::*;
                 unsafe {
@@ -1983,7 +2189,7 @@ crate::x86_sse2! {
         }
     }
 
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     unsafe fn simd_sum_u64_avx2(vals: &[u64], valid: &[u64], sel: &SelectionMask) -> u64 {
         use crate::x86_arch::*;
         unsafe {
@@ -2011,21 +2217,28 @@ crate::x86_sse2! {
                         a3 = _mm256_add_epi64(a3, _mm256_loadu_si256(p.add(base + 3)));
                     }
                 } else if chunk.len() == 64 && m.count_ones() >= 12 {
-                    // Vectorized masked sum on AVX2 for dense/moderate selectivity (eliminates scalar cliff).
+                    // Vectorized masked sum on AVX2 with dual accumulators (a0/a1) breaking loop-carried deps.
                     let p = chunk.as_ptr() as *const __m256i;
                     let zero = _mm256_setzero_si256();
                     let mut rem = m;
                     let mut k = 0usize;
                     while rem != 0 {
-                        let nib = rem & 0xF;
-                        if nib != 0 {
+                        let nib0 = rem & 0xF;
+                        if nib0 != 0 {
                             let v = _mm256_loadu_si256(p.add(k));
-                            let mv = _mm256_sllv_epi64(_mm256_set1_epi64x(nib as i64), bit_shifts);
+                            let mv = _mm256_sllv_epi64(_mm256_set1_epi64x(nib0 as i64), bit_shifts);
                             let mask = _mm256_cmpgt_epi64(zero, mv);
                             a0 = _mm256_add_epi64(a0, _mm256_and_si256(v, mask));
                         }
-                        rem >>= 4;
-                        k += 1;
+                        let nib1 = (rem >> 4) & 0xF;
+                        if nib1 != 0 {
+                            let v = _mm256_loadu_si256(p.add(k + 1));
+                            let mv = _mm256_sllv_epi64(_mm256_set1_epi64x(nib1 as i64), bit_shifts);
+                            let mask = _mm256_cmpgt_epi64(zero, mv);
+                            a1 = _mm256_add_epi64(a1, _mm256_and_si256(v, mask));
+                        }
+                        rem >>= 8;
+                        k += 2;
                     }
                 } else {
                     while m != 0 {
@@ -2045,7 +2258,7 @@ crate::x86_sse2! {
                 .wrapping_add(buf[3])
         }
     }
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     unsafe fn simd_sum_i64_avx2(vals: &[i64], valid: &[u64], sel: &SelectionMask) -> i64 {
         unsafe {
             simd_sum_u64_avx2(
@@ -2055,7 +2268,7 @@ crate::x86_sse2! {
             ) as i64
         }
     }
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
     unsafe fn simd_sum_f64_avx2(vals: &[f64], valid: &[u64], sel: &SelectionMask) -> f64 {
         use crate::x86_arch::*;
         unsafe {
@@ -2088,15 +2301,22 @@ crate::x86_sse2! {
                     let mut rem = m;
                     let mut k = 0usize;
                     while rem != 0 {
-                        let nib = rem & 0xF;
-                        if nib != 0 {
+                        let nib0 = rem & 0xF;
+                        if nib0 != 0 {
                             let v = _mm256_loadu_pd(p.add(k * 4));
-                            let mv = _mm256_sllv_epi64(_mm256_set1_epi64x(nib as i64), bit_shifts);
+                            let mv = _mm256_sllv_epi64(_mm256_set1_epi64x(nib0 as i64), bit_shifts);
                             let masked = _mm256_blendv_pd(zero_pd, v, _mm256_castsi256_pd(mv));
                             a0 = _mm256_add_pd(a0, masked);
                         }
-                        rem >>= 4;
-                        k += 1;
+                        let nib1 = (rem >> 4) & 0xF;
+                        if nib1 != 0 {
+                            let v = _mm256_loadu_pd(p.add((k + 1) * 4));
+                            let mv = _mm256_sllv_epi64(_mm256_set1_epi64x(nib1 as i64), bit_shifts);
+                            let masked = _mm256_blendv_pd(zero_pd, v, _mm256_castsi256_pd(mv));
+                            a1 = _mm256_add_pd(a1, masked);
+                        }
+                        rem >>= 8;
+                        k += 2;
                     }
                 } else {
                     while m != 0 {
@@ -2117,7 +2337,7 @@ crate::x86_sse2! {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! def_avx512_cmp_fns {
     ($fn_cmp:ident, $fn_btw:ident, $ty:ty, $setup1:expr, $step1:expr, $setup2:expr, $step2:expr) => {
-        #[target_feature(enable = "avx512f")]
+        #[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn $fn_cmp<const OP: u8>(
             vals: &[$ty],
             valid: &[u64],
@@ -2135,7 +2355,7 @@ macro_rules! def_avx512_cmp_fns {
                 ));
             }
         }
-        #[target_feature(enable = "avx512f")]
+        #[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn $fn_btw(vals: &[$ty], valid: &[u64], lo: $ty, hi: $ty, sel: &mut SelectionMask) {
             use crate::x86_arch::*;
             unsafe {
@@ -2359,7 +2579,7 @@ fn scalar_minmax_f64(vals: &[f64], valid: &[u64], sel: &SelectionMask) -> Option
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn simd_sum_u64_avx512(vals: &[u64], valid: &[u64], sel: &SelectionMask) -> u64 {
     use crate::x86_arch::*;
     unsafe {
@@ -2408,7 +2628,7 @@ unsafe fn simd_sum_u64_avx512(vals: &[u64], valid: &[u64], sel: &SelectionMask) 
     }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn simd_sum_i64_avx512(vals: &[i64], valid: &[u64], sel: &SelectionMask) -> i64 {
     unsafe {
         simd_sum_u64_avx512(
@@ -2419,7 +2639,7 @@ unsafe fn simd_sum_i64_avx512(vals: &[i64], valid: &[u64], sel: &SelectionMask) 
     }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn simd_sum_f64_avx512(vals: &[f64], valid: &[u64], sel: &SelectionMask) -> f64 {
     use crate::x86_arch::*;
     unsafe {
@@ -2467,7 +2687,7 @@ unsafe fn simd_sum_f64_avx512(vals: &[f64], valid: &[u64], sel: &SelectionMask) 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! def_avx512_minmax_int {
     ($name:ident, $ty:ty, $init_lo:expr, $init_hi:expr, $vmin:ident, $vmax:ident, $rmin:ident, $rmax:ident) => {
-        #[target_feature(enable = "avx512f")]
+        #[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn $name(vals: &[$ty], valid: &[u64], sel: &SelectionMask) -> Option<($ty, $ty)> {
             use crate::x86_arch::*;
             unsafe {
@@ -2550,7 +2770,7 @@ def_avx512_minmax_int!(
 );
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn simd_minmax_f64_avx512(
     vals: &[f64],
     valid: &[u64],
@@ -2623,8 +2843,59 @@ fn collect_64_simd<T: Copy>(vals: &[T], valid: &[u64], sel: &SelectionMask, out:
         assert!(core::mem::size_of::<T>() == 8 && core::mem::align_of::<T>() == 8);
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if vals.len() >= 8 && crate::detect::avx512f() {
+    if vals.len() >= 8 && crate::detect::avx512f() && crate::detect::bmi2_popcnt() {
         unsafe { simd_collect_64_avx512(vals, valid, sel, out) };
+        return;
+    }
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if crate::detect::bmi2_popcnt() {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn collect_bmi<T: Copy>(
+            vals: &[T],
+            valid: &[u64],
+            sel: &SelectionMask,
+            out: &mut Vec<T>,
+        ) {
+            let nw = sel
+                .words
+                .len()
+                .min(valid.len())
+                .min(vals.len().div_ceil(64));
+            let mut total_add = 0usize;
+            for (wi, chunk) in vals.chunks(64).enumerate().take(nw) {
+                let mut w = sel.words[wi] & valid[wi];
+                if chunk.len() < 64 {
+                    w &= tail_mask(chunk.len());
+                }
+                total_add += w.count_ones() as usize;
+            }
+            if total_add == 0 {
+                return;
+            }
+            let base_len = out.len();
+            out.reserve(total_add);
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(base_len);
+                for (wi, chunk) in vals.chunks(64).enumerate().take(nw) {
+                    let mut m = sel.words[wi] & valid[wi];
+                    if chunk.len() < 64 {
+                        m &= tail_mask(chunk.len());
+                    }
+                    let src = chunk.as_ptr();
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        dst.write(*src.add(bi));
+                        dst = dst.add(1);
+                    }
+                }
+                out.set_len(base_len + total_add);
+            }
+        }
+        unsafe { collect_bmi(vals, valid, sel, out) };
         return;
     }
     let nw = sel
@@ -2637,13 +2908,13 @@ fn collect_64_simd<T: Copy>(vals: &[T], valid: &[u64], sel: &SelectionMask, out:
         while m != 0 {
             let bi = m.trailing_zeros() as usize;
             m &= m.wrapping_sub(1);
-            out.push(chunk[bi]);
+            crate::bpath_prim::fast_push(out, chunk[bi]);
         }
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn simd_collect_64_avx512<T: Copy>(
     vals: &[T],
     valid: &[u64],

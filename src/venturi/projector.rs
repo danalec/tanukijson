@@ -4,11 +4,14 @@
 //! Stage-1 `SlimBitmasks` -> depth-aware `ProjectionPlan` -> BMI2/popcnt Subtree Vaulting
 //! -> L1/L2-resident `ColumnBatch` SoA (1T + parallel NDJSON & Stream).
 use super::batch::{ColumnBatch, ColumnData, DEFAULT_BATCH_ROWS, DictL1Slot};
-use super::plan::{ColKind, PlanSlot, ProjectionPlan};
+use super::plan::{ColKind, CompiledCol, PlanNode, PlanSlot, ProjectionPlan};
 use crate::index_parser::ParserScratch;
-use crate::ondemand::{LazyOndemand, LazyValue, for_each_lazy_root_in_slice};
+use crate::ondemand::{
+    LazyOndemand, LazyValue, for_each_lazy_root_in_slice, for_each_ndjson_lazy_batch,
+    for_each_ndjson_lazy_batch_bytes,
+};
 use crate::parser::JsonParseError;
-use crate::token_ondemand::{TokenValue, for_each_ndjson_token_batch};
+use crate::token_ondemand::{ObjectCursor, TokenValue};
 use std::vec::Vec;
 
 const PAR_MIN_BYTES: usize = 256 * 1024;
@@ -48,25 +51,25 @@ impl ProjectorConfig {
 
 /// Reusable column writer cache synchronized across rows of a [`ColumnBatch`].
 pub(crate) struct BatchWriters {
-    dict_l1: Vec<DictL1Slot>,
+    dict_l1: crate::bpath_prim::SmallBuf<DictL1Slot, 8>,
     str_buf: Vec<u8>,
 }
 
 impl BatchWriters {
     pub(crate) fn new(plan: &ProjectionPlan) -> Self {
-        let mut dict_l1 = Vec::with_capacity(plan.len());
+        let mut dict_l1 = crate::bpath_prim::SmallBuf::new();
         for _ in 0..plan.len() {
             dict_l1.push(DictL1Slot::new());
         }
         Self {
             dict_l1,
-            str_buf: Vec::with_capacity(64),
+            str_buf: Vec::new(),
         }
     }
 
     #[inline]
     pub(crate) fn invalidate(&mut self) {
-        for slot in &mut self.dict_l1 {
+        for slot in self.dict_l1.as_mut_slice() {
             slot.valid = false;
         }
     }
@@ -346,9 +349,40 @@ fn pack_key16(kb: &[u8]) -> (u64, u64) {
     (w0, w1)
 }
 
+#[inline(always)]
+fn run_ndjson_tokens<'a, const CHECK_UTF8: bool, const BMI2: bool, F>(
+    bytes: &'a [u8],
+    scratch: &mut ParserScratch,
+    on_doc: F,
+) -> Result<(), JsonParseError>
+where
+    F: FnMut(TokenValue<'_, 'a, '_>) -> Result<bool, JsonParseError>,
+{
+    crate::token_ondemand::run_token_ndjson::<CHECK_UTF8, BMI2, 16_384, _>(bytes, scratch, on_doc)
+}
+
+#[inline(always)]
+fn run_ndjson_lazy<'a, const CHECK_UTF8: bool, F>(
+    bytes: &'a [u8],
+    scratch: &mut ParserScratch,
+    on_doc: F,
+) -> Result<(), JsonParseError>
+where
+    F: FnMut(LazyValue<'_, 'a>) -> Result<bool, JsonParseError>,
+{
+    if CHECK_UTF8 {
+        for_each_ndjson_lazy_batch_bytes(bytes, scratch, on_doc)
+    } else {
+        // SAFETY: callers with `CHECK_UTF8 == false` pass validated `&str` bytes.
+        let s = unsafe { core::str::from_utf8_unchecked(bytes) };
+        for_each_ndjson_lazy_batch(s, scratch, on_doc)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn project_ndjson_1col_typed<F, P>(
-    input: &str,
+#[inline(always)]
+fn project_ndjson_1col_typed<const CHECK_UTF8: bool, const BMI2: bool, F, P>(
+    bytes: &[u8],
     target_key: &str,
     col_idx: usize,
     limit: usize,
@@ -371,7 +405,7 @@ where
     ) -> Result<bool, JsonParseError>,
 {
     let mut valid_acc = 0u64;
-    let res = for_each_ndjson_token_batch(input, scratch, |doc| {
+    let res = run_ndjson_tokens::<CHECK_UTF8, BMI2, _>(bytes, scratch, |doc| {
         let row = batch.alloc_prepared_row();
         if doc.peek_byte()? != b'{' {
             doc.skip();
@@ -415,8 +449,176 @@ where
     res
 }
 
-fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
-    input: &str,
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn extract_kcol_fallback(
+    mut obj: ObjectCursor<'_, '_, '_>,
+    root_node: &PlanNode,
+    cols: &[CompiledCol],
+    k: usize,
+    row: usize,
+    batch: &mut ColumnBatch,
+    writers: &mut BatchWriters,
+    kbuf: &mut Vec<u8>,
+) -> Result<([u8; 4], usize), JsonParseError> {
+    let all_mask = (1u64 << k) - 1;
+    let mut seen_mask = 0u64;
+    let mut seen_order = [0u8; 4];
+    let mut found = 0usize;
+    while let Some((fk, child)) = obj.next_field_in(kbuf)? {
+        if let Some(slot_idx) = root_node.choker.match_bytes(fk.as_bytes()) {
+            let col_idx = root_node.slots[slot_idx].col_idx.unwrap() as usize;
+            extract_token_leaf(
+                child,
+                cols[col_idx].kind,
+                col_idx,
+                row,
+                batch,
+                writers,
+                false,
+            )?;
+            let bit = 1u64 << slot_idx;
+            if (seen_mask & bit) == 0 {
+                if found < 4 {
+                    seen_order[found] = slot_idx as u8;
+                    found += 1;
+                }
+                seen_mask |= bit;
+                if seen_mask == all_mask {
+                    break;
+                }
+            }
+        } else {
+            child.skip();
+        }
+    }
+    Ok((seen_order, found))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn project_ndjson_kcol_ordered<const CHECK_UTF8: bool, const BMI2: bool, F: FnMut(&ColumnBatch)>(
+    bytes: &[u8],
+    root_node: &PlanNode,
+    cols: &[CompiledCol],
+    limit: usize,
+    flush_at_limit: bool,
+    use_prepared: bool,
+    scratch: &mut ParserScratch,
+    batch: &mut ColumnBatch,
+    writers: &mut BatchWriters,
+    on_batch: &mut F,
+) -> Result<(), JsonParseError> {
+    let k = cols.len();
+    let mut order = [0u8, 1, 2, 3];
+    let mut order_locked = false;
+    let mut kbuf = Vec::new();
+    run_ndjson_tokens::<CHECK_UTF8, BMI2, _>(bytes, scratch, |doc| {
+        let row = batch.alloc_prepared_row();
+        if doc.peek_byte()? != b'{' {
+            doc.skip();
+        } else if !order_locked {
+            let obj = doc.object()?;
+            let (seen_order, found) =
+                extract_kcol_fallback(obj, root_node, cols, k, row, batch, writers, &mut kbuf)?;
+            if found == k {
+                order = seen_order;
+                order_locked = true;
+            }
+        } else {
+            let doc_tp = doc.tok_ptr();
+            let cur = doc.into_cur();
+            let mut obj = TokenValue::from_cur(cur).object()?;
+            let mut all_hit = true;
+            for &slot_u8 in &order[..k] {
+                let slot_idx = slot_u8 as usize;
+                let col_idx = root_node.slots[slot_idx].col_idx.unwrap() as usize;
+                let Some(child) = obj.try_find_field(&root_node.keys[slot_idx])? else {
+                    all_hit = false;
+                    break;
+                };
+                extract_token_leaf(
+                    child,
+                    cols[col_idx].kind,
+                    col_idx,
+                    row,
+                    batch,
+                    writers,
+                    false,
+                )?;
+            }
+            if !all_hit {
+                obj.abandon();
+                batch.clear_row_validity(row);
+                unsafe { cur.set_tok_ptr(doc_tp) };
+                let obj2 = TokenValue::from_cur(cur).object()?;
+                let (seen_order, found) = extract_kcol_fallback(
+                    obj2, root_node, cols, k, row, batch, writers, &mut kbuf,
+                )?;
+                if found == k && seen_order != order {
+                    order = seen_order;
+                }
+            }
+        }
+        if flush_at_limit {
+            flush_if_full(batch, writers, limit, use_prepared, on_batch);
+        }
+        Ok(true)
+    })
+}
+
+fn project_ndjson_core<const CHECK_UTF8: bool, F: FnMut(&ColumnBatch)>(
+    bytes: &[u8],
+    plan: &ProjectionPlan,
+    cfg: ProjectorConfig,
+    scratch: &mut ParserScratch,
+    batch: &mut ColumnBatch,
+    flush_at_limit: bool,
+    on_batch: F,
+) -> Result<(), JsonParseError> {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if crate::detect::avx2() && crate::detect::bmi2_popcnt() {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn run_avx2<const C: bool, F: FnMut(&ColumnBatch)>(
+            bytes: &[u8],
+            plan: &ProjectionPlan,
+            cfg: ProjectorConfig,
+            scratch: &mut ParserScratch,
+            batch: &mut ColumnBatch,
+            flush_at_limit: bool,
+            on_batch: F,
+        ) -> Result<(), JsonParseError> {
+            project_ndjson_impl::<C, true, F>(
+                bytes,
+                plan,
+                cfg,
+                scratch,
+                batch,
+                flush_at_limit,
+                on_batch,
+            )
+        }
+        return unsafe {
+            run_avx2::<CHECK_UTF8, F>(bytes, plan, cfg, scratch, batch, flush_at_limit, on_batch)
+        };
+    }
+    project_ndjson_impl::<CHECK_UTF8, false, F>(
+        bytes,
+        plan,
+        cfg,
+        scratch,
+        batch,
+        flush_at_limit,
+        on_batch,
+    )
+}
+
+#[inline(always)]
+fn project_ndjson_impl<const CHECK_UTF8: bool, const BMI2: bool, F: FnMut(&ColumnBatch)>(
+    bytes: &[u8],
     plan: &ProjectionPlan,
     cfg: ProjectorConfig,
     scratch: &mut ParserScratch,
@@ -424,7 +626,7 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
     flush_at_limit: bool,
     mut on_batch: F,
 ) -> Result<(), JsonParseError> {
-    if input.is_empty() || plan.is_empty() {
+    if bytes.is_empty() || plan.is_empty() {
         return Ok(());
     }
     let limit = if flush_at_limit {
@@ -452,8 +654,8 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
             let target_key = root_node.keys[0].as_str();
             let early_exit = cfg.unique_keys_early_exit;
             match cols[col_idx].kind {
-                ColKind::U64 => project_ndjson_1col_typed(
-                    input,
+                ColKind::U64 => project_ndjson_1col_typed::<CHECK_UTF8, BMI2, _, _>(
+                    bytes,
                     target_key,
                     col_idx,
                     limit,
@@ -474,8 +676,8 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
                         None => Ok(false),
                     },
                 )?,
-                ColKind::I64 => project_ndjson_1col_typed(
-                    input,
+                ColKind::I64 => project_ndjson_1col_typed::<CHECK_UTF8, BMI2, _, _>(
+                    bytes,
                     target_key,
                     col_idx,
                     limit,
@@ -496,8 +698,8 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
                         None => Ok(false),
                     },
                 )?,
-                ColKind::F64 => project_ndjson_1col_typed(
-                    input,
+                ColKind::F64 => project_ndjson_1col_typed::<CHECK_UTF8, BMI2, _, _>(
+                    bytes,
                     target_key,
                     col_idx,
                     limit,
@@ -518,8 +720,8 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
                         None => Ok(false),
                     },
                 )?,
-                ColKind::Bool => project_ndjson_1col_typed(
-                    input,
+                ColKind::Bool => project_ndjson_1col_typed::<CHECK_UTF8, BMI2, _, _>(
+                    bytes,
                     target_key,
                     col_idx,
                     limit,
@@ -538,8 +740,8 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
                         None => Ok(false),
                     },
                 )?,
-                ColKind::DictStr => project_ndjson_1col_typed(
-                    input,
+                ColKind::DictStr => project_ndjson_1col_typed::<CHECK_UTF8, BMI2, _, _>(
+                    bytes,
                     target_key,
                     col_idx,
                     limit,
@@ -560,8 +762,8 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
                         None => Ok(false),
                     },
                 )?,
-                ColKind::RawStr => project_ndjson_1col_typed(
-                    input,
+                ColKind::RawStr => project_ndjson_1col_typed::<CHECK_UTF8, BMI2, _, _>(
+                    bytes,
                     target_key,
                     col_idx,
                     limit,
@@ -578,6 +780,24 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
                     },
                 )?,
             }
+        } else if (2..=4).contains(&cols.len())
+            && root_node.slots.len() == cols.len()
+            && cfg.unique_keys_early_exit
+            && !cfg.ablate_esc_gate
+            && root_node.slots.iter().all(|s| s.col_idx.is_some())
+        {
+            project_ndjson_kcol_ordered::<CHECK_UTF8, BMI2, _>(
+                bytes,
+                root_node,
+                cols,
+                limit,
+                flush_at_limit,
+                use_prepared,
+                scratch,
+                batch,
+                &mut writers,
+                &mut on_batch,
+            )?;
         } else {
             let all_mask = if cfg.unique_keys_early_exit && root_node.slots.len() <= 64 {
                 if root_node.slots.len() == 64 {
@@ -590,9 +810,9 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
             };
             const MAX_PRED: usize = 16;
             let mut pred = [PredField::UNKNOWN; MAX_PRED];
-            let mut kbuf = Vec::with_capacity(64);
+            let mut kbuf = Vec::new();
 
-            for_each_ndjson_token_batch(input, scratch, |doc| {
+            run_ndjson_tokens::<CHECK_UTF8, BMI2, _>(bytes, scratch, |doc| {
                 let row = batch.alloc_prepared_row();
                 if doc.peek_byte()? != b'{' {
                     doc.skip();
@@ -691,7 +911,7 @@ fn project_ndjson_core<F: FnMut(&ColumnBatch)>(
             })?;
         }
     } else {
-        crate::ondemand::for_each_ndjson_lazy_batch(input, scratch, |doc| {
+        run_ndjson_lazy::<CHECK_UTF8, _>(bytes, scratch, |doc| {
             let row = batch.alloc_prepared_row();
             project_node(doc, plan, 0, row, batch, &mut writers, cfg)?;
             if flush_at_limit {
@@ -717,7 +937,18 @@ pub(crate) fn project_ndjson_single_batch(
     scratch: &mut ParserScratch,
     batch: &mut ColumnBatch,
 ) -> Result<(), JsonParseError> {
-    project_ndjson_core(input, plan, cfg, scratch, batch, false, |_| {})
+    project_ndjson_core::<false, _>(input.as_bytes(), plan, cfg, scratch, batch, false, |_| {})
+}
+
+/// Stream raw UTF-8 NDJSON `bytes` into a single prepared `batch` with fused Stage-1 SIMD UTF-8 validation.
+pub(crate) fn project_ndjson_single_batch_bytes(
+    bytes: &[u8],
+    plan: &ProjectionPlan,
+    cfg: ProjectorConfig,
+    scratch: &mut ParserScratch,
+    batch: &mut ColumnBatch,
+) -> Result<(), JsonParseError> {
+    project_ndjson_core::<true, _>(bytes, plan, cfg, scratch, batch, false, |_| {})
 }
 
 /// Stream NDJSON lines through Stage-1 `SlimBitmasks` into reusable [`ColumnBatch`]es.
@@ -730,6 +961,24 @@ pub fn project_ndjson<F: FnMut(&ColumnBatch)>(
 ) -> Result<(), JsonParseError> {
     project_ndjson_with_config(
         input,
+        plan,
+        ProjectorConfig::default(),
+        scratch,
+        batch,
+        on_batch,
+    )
+}
+
+/// Stream raw UTF-8 NDJSON `bytes` into reusable [`ColumnBatch`]es with fused Stage-1 SIMD UTF-8 validation.
+pub fn project_ndjson_bytes<F: FnMut(&ColumnBatch)>(
+    bytes: &[u8],
+    plan: &ProjectionPlan,
+    scratch: &mut ParserScratch,
+    batch: &mut ColumnBatch,
+    on_batch: F,
+) -> Result<(), JsonParseError> {
+    project_ndjson_with_config_bytes(
+        bytes,
         plan,
         ProjectorConfig::default(),
         scratch,
@@ -766,26 +1015,40 @@ pub fn project_ndjson_with_config<F: FnMut(&ColumnBatch)>(
     batch: &mut ColumnBatch,
     on_batch: F,
 ) -> Result<(), JsonParseError> {
-    project_ndjson_core(input, plan, cfg, scratch, batch, true, on_batch)
+    project_ndjson_core::<false, _>(input.as_bytes(), plan, cfg, scratch, batch, true, on_batch)
 }
 
-/// Parallel NDJSON projection over newline-aligned chunks (`>= 256 KiB`), preserving exact chunk order.
-pub fn project_ndjson_par<T: Send, F: Fn(&ColumnBatch) -> T + Sync>(
-    input: &str,
+/// Stream raw UTF-8 NDJSON `bytes` with explicit [`ProjectorConfig`] and fused Stage-1 SIMD UTF-8 validation.
+pub fn project_ndjson_with_config_bytes<F: FnMut(&ColumnBatch)>(
+    bytes: &[u8],
+    plan: &ProjectionPlan,
+    cfg: ProjectorConfig,
+    scratch: &mut ParserScratch,
+    batch: &mut ColumnBatch,
+    on_batch: F,
+) -> Result<(), JsonParseError> {
+    project_ndjson_core::<true, _>(bytes, plan, cfg, scratch, batch, true, on_batch)
+}
+
+pub(crate) fn project_ndjson_par_core<
+    const CHECK_UTF8: bool,
+    T: Send,
+    F: Fn(&ColumnBatch) -> T + Sync,
+>(
+    bytes: &[u8],
     plan: &ProjectionPlan,
     cfg: &ProjectorConfig,
     on_batch: F,
 ) -> Result<Vec<T>, JsonParseError> {
-    if input.is_empty() || plan.is_empty() {
+    if bytes.is_empty() || plan.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = input.as_bytes();
     let threads = crate::pool::effective_threads();
     if bytes.len() < PAR_MIN_BYTES || threads <= 1 {
         let mut results = Vec::new();
         crate::pool::with_tls_scratch(|sc| {
             crate::pool::with_tls_batch(plan, cfg.effective_batch_rows(), |batch| {
-                project_ndjson_with_config(input, plan, *cfg, sc, batch, |b| {
+                project_ndjson_core::<CHECK_UTF8, _>(bytes, plan, *cfg, sc, batch, true, |b| {
                     results.push(on_batch(b))
                 })
             })
@@ -803,7 +1066,7 @@ pub fn project_ndjson_par<T: Send, F: Fn(&ColumnBatch) -> T + Sync>(
         } else {
             bytes.len()
         };
-        chunks.push(&input[off..end]);
+        chunks.push(&bytes[off..end]);
         off = end;
     }
     let mapped = crate::pool::global_pool().par_map_indexed(chunks.len(), 2, &|idx,
@@ -823,7 +1086,7 @@ pub fn project_ndjson_par<T: Send, F: Fn(&ColumnBatch) -> T + Sync>(
         });
         batch.reconfigure(plan, cap);
         let mut local = Vec::new();
-        project_ndjson_with_config(chunks[idx], plan, *cfg, sc, batch, |b| {
+        project_ndjson_core::<CHECK_UTF8, _>(chunks[idx], plan, *cfg, sc, batch, true, |b| {
             local.push(on_batch(b))
         })?;
         Ok(local)
@@ -833,6 +1096,27 @@ pub fn project_ndjson_par<T: Send, F: Fn(&ColumnBatch) -> T + Sync>(
         out.extend(r?);
     }
     Ok(out)
+}
+
+/// Parallel NDJSON projection over newline-aligned chunks (`>= 256 KiB`), preserving exact chunk order.
+pub fn project_ndjson_par<T: Send, F: Fn(&ColumnBatch) -> T + Sync>(
+    input: &str,
+    plan: &ProjectionPlan,
+    cfg: &ProjectorConfig,
+    on_batch: F,
+) -> Result<Vec<T>, JsonParseError> {
+    project_ndjson_par_core::<false, T, F>(input.as_bytes(), plan, cfg, on_batch)
+}
+
+/// Parallel raw UTF-8 NDJSON projection over newline-aligned chunks (`>= 256 KiB`) with fused
+/// single-pass Stage-1 SIMD UTF-8 validation.
+pub fn project_ndjson_par_bytes<T: Send, F: Fn(&ColumnBatch) -> T + Sync>(
+    bytes: &[u8],
+    plan: &ProjectionPlan,
+    cfg: &ProjectorConfig,
+    on_batch: F,
+) -> Result<Vec<T>, JsonParseError> {
+    project_ndjson_par_core::<true, T, F>(bytes, plan, cfg, on_batch)
 }
 
 #[inline(always)]

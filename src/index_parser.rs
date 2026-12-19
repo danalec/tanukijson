@@ -16,6 +16,10 @@ pub struct ParserScratch {
     pub(crate) index: CompactIndex,
     pub(crate) slim_bitmasks: SlimBitmasks,
     pub(crate) tape: Tape<'static>,
+    #[cfg(feature = "dom")]
+    pub(crate) dom_staging: Vec<(u32, Value)>,
+    #[cfg(feature = "dom")]
+    pub(crate) dom_dedup_seen: crate::bpath_prim::GenStamp,
 }
 impl ParserScratch {
     pub fn new() -> Self {
@@ -26,6 +30,10 @@ impl ParserScratch {
             index: CompactIndex::with_capacity(bytes_len),
             slim_bitmasks: SlimBitmasks::with_capacity(bytes_len),
             tape: Tape::new(),
+            #[cfg(feature = "dom")]
+            dom_staging: Vec::new(),
+            #[cfg(feature = "dom")]
+            dom_dedup_seen: crate::bpath_prim::GenStamp::default(),
         }
     }
     pub(crate) fn for_tokens(bytes_len: usize) -> Self {
@@ -33,6 +41,10 @@ impl ParserScratch {
             index: CompactIndex::with_capacity_for_tokens(bytes_len),
             slim_bitmasks: SlimBitmasks::default(),
             tape: Tape::new(),
+            #[cfg(feature = "dom")]
+            dom_staging: Vec::new(),
+            #[cfg(feature = "dom")]
+            dom_dedup_seen: crate::bpath_prim::GenStamp::default(),
         }
     }
     pub(crate) fn for_slim(bytes_len: usize) -> Self {
@@ -40,6 +52,10 @@ impl ParserScratch {
             index: CompactIndex::default(),
             slim_bitmasks: SlimBitmasks::with_capacity(bytes_len),
             tape: Tape::new(),
+            #[cfg(feature = "dom")]
+            dom_staging: Vec::new(),
+            #[cfg(feature = "dom")]
+            dom_dedup_seen: crate::bpath_prim::GenStamp::default(),
         }
     }
 }
@@ -130,9 +146,8 @@ pub(crate) fn par_join_json(chunks: Vec<Vec<u8>>) -> String {
     // SAFETY: chunks only contain valid ASCII JSON syntax and UTF-8 string payloads.
     unsafe { String::from_utf8_unchecked(out) }
 }
-/// Partition an NDJSON document (`>= 256 KiB` with >1 thread) into newline-aligned parallel slices.
-pub(crate) fn par_ndjson_chunks(input: &str, min_chunk: usize) -> Option<Vec<&str>> {
-    let bytes = input.as_bytes();
+/// Partition an NDJSON byte slice (`>= 256 KiB` with >1 thread) into newline-aligned parallel slices.
+pub(crate) fn par_ndjson_byte_chunks(bytes: &[u8], min_chunk: usize) -> Option<Vec<&[u8]>> {
     let threads = crate::pool::effective_threads();
     if threads <= 1 || bytes.len() < 262_144 {
         return None;
@@ -148,10 +163,21 @@ pub(crate) fn par_ndjson_chunks(input: &str, min_chunk: usize) -> Option<Vec<&st
         } else {
             bytes.len()
         };
-        chunks.push(&input[off..end]);
+        chunks.push(&bytes[off..end]);
         off = end;
     }
     Some(chunks)
+}
+/// Partition an NDJSON document (`>= 256 KiB` with >1 thread) into newline-aligned parallel slices.
+pub(crate) fn par_ndjson_chunks(input: &str, min_chunk: usize) -> Option<Vec<&str>> {
+    let chunks = par_ndjson_byte_chunks(input.as_bytes(), min_chunk)?;
+    // SAFETY: `input` is valid UTF-8 and every split boundary is either `0`, `input.len()`, or immediately after ASCII `b'\n'`.
+    Some(
+        chunks
+            .into_iter()
+            .map(|b| unsafe { core::str::from_utf8_unchecked(b) })
+            .collect(),
+    )
 }
 /// Decode a single RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`) into `out`.
 /// On malformed escape, returns `Err(byte_offset_of_tilde)`.
@@ -214,12 +240,14 @@ def_tape_walker!(
     Value::I64,
     Value::U64,
     Value::F64,
-    |a: &mut ArenaBuildState, s: &str| { Value::String(a.0.intern_str_seeded(s, a.1).0) },
+    |a: &mut ArenaBuildState, s: &str| {
+        Value::String(a.0.intern_str_seeded_mode::<AES>(s, a.1).0)
+    },
     |a: &mut ArenaBuildState, t: &Tape<'_>, mut c: usize, end: usize, len: usize| {
         let start = a.0.begin_array(len);
         let mut i = 0usize;
         while c < end {
-            let (v, nxt) = tape_to_arena(t, c, a);
+            let (v, nxt) = tape_to_arena::<AES>(t, c, a);
             unsafe { a.0.write_array_elem(start + i, v) };
             i += 1;
             c = nxt;
@@ -228,7 +256,9 @@ def_tape_walker!(
     },
     |a: &mut ArenaBuildState, t: &Tape<'_>, mut c: usize, end: usize, count: usize| {
         let base = a.2.len();
-        a.2.reserve(count);
+        if a.2.capacity() - base < count {
+            crate::bpath_prim::vec_reserve_cold(&mut a.2, count);
+        }
         let use_stamp = count > 32;
         let epoch = if use_stamp {
             a.3.next_epoch(a.0.strings().len().max(64))
@@ -240,7 +270,7 @@ def_tape_walker!(
             let Some((k, vi)) = t.resolve_str_at(c) else {
                 break;
             };
-            let (kid, existed) = a.0.intern_str_seeded(k, a.1);
+            let (kid, existed) = a.0.intern_str_seeded_mode::<AES>(k, a.1);
             let kid32 = kid as u32;
             if a.2.len() > base && kid32 <= prev_kid {
                 unsorted = true;
@@ -255,13 +285,38 @@ def_tape_walker!(
                 dup_cand |= existed && (obj_bloom & bit) != 0;
                 obj_bloom |= bit;
             }
-            let (v, nxt) = tape_to_arena(t, vi, a);
-            a.2.push((kid32, v));
+            let (v, nxt) = tape_to_arena::<AES>(t, vi, a);
+            crate::bpath_prim::fast_push(&mut a.2, (kid32, v));
             c = nxt;
         }
         Value::Object(a.0.push_object_staged(&mut a.2, base, dup_cand, unsorted))
     }
 );
+
+#[cfg(feature = "dom")]
+fn run_tape_to_arena(tape: &Tape<'_>, ctx: &mut ArenaBuildState) -> Value {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    {
+        if crate::detect::bmi2_popcnt() && crate::detect::aes() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt,aes")]
+            unsafe fn run_bmi_aes(tape: &Tape<'_>, ctx: &mut ArenaBuildState) -> Value {
+                tape_to_arena::<true>(tape, 0, ctx).0
+            }
+            return unsafe { run_bmi_aes(tape, ctx) };
+        }
+        if crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+            unsafe fn run_bmi(tape: &Tape<'_>, ctx: &mut ArenaBuildState) -> Value {
+                tape_to_arena::<false>(tape, 0, ctx).0
+            }
+            return unsafe { run_bmi(tape, ctx) };
+        }
+    }
+    tape_to_arena::<false>(tape, 0, ctx).0
+}
 /// Parse `input` into a fresh [`Arena`] using a reusable [`ParserScratch`].
 #[cfg(feature = "dom")]
 pub fn parse_with_scratch(
@@ -269,30 +324,155 @@ pub fn parse_with_scratch(
     scratch: &mut ParserScratch,
 ) -> Result<Arena, JsonParseError> {
     let seeds = super::intern::process_seeds();
-    with_scratch_tape(input, scratch, |tape| {
+    let mut staging = core::mem::take(&mut scratch.dom_staging);
+    staging.clear();
+    let dedup_seen = core::mem::take(&mut scratch.dom_dedup_seen);
+    let mut staging_slot = Some((staging, dedup_seen));
+    let res = with_scratch_tape(input, scratch, |tape| {
+        let (st, ds) = staging_slot.take().unwrap();
         let wl = tape.words.len();
         let mut ctx = (
             Arena::with_capacity((wl / 4).max(8), (wl / 12).max(8), (wl / 10).max(8)),
             seeds,
-            Vec::new(),
-            crate::bpath_prim::GenStamp::default(),
+            st,
+            ds,
         );
         ctx.0.set_source_hint(input.len());
-        let root = tape_to_arena(tape, 0, &mut ctx).0;
+        let root = run_tape_to_arena(tape, &mut ctx);
         ctx.0.set_root(root);
+        staging_slot = Some((ctx.2, ctx.3));
         ctx.0
-    })
+    });
+    if let Some((st, ds)) = staging_slot {
+        scratch.dom_staging = st;
+        scratch.dom_dedup_seen = ds;
+    }
+    res
 }
 #[cfg(feature = "dom")]
 pub(super) fn parse_indexed(input: &str) -> Result<Arena, JsonParseError> {
     crate::pool::with_tls_scratch(|scratch| parse_with_scratch(input, scratch))
 }
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_ctrl_avx2(ptr: *const u8, len: usize) -> Option<usize> {
+    use crate::x86_arch::*;
+    let c1f = _mm256_set1_epi8(0x1F);
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let v0 = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i) };
+        let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(v0, c1f), c1f)) as u32;
+        if m0 != 0 {
+            return Some(i + m0.trailing_zeros() as usize);
+        }
+        let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(v1, c1f), c1f)) as u32;
+        if m1 != 0 {
+            return Some(i + 32 + m1.trailing_zeros() as usize);
+        }
+        i += 64;
+    }
+    while i + 32 <= len {
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(v, c1f), c1f)) as u32;
+        if m != 0 {
+            return Some(i + m.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    let tail = unsafe { _mm256_loadu_si256(ptr.add(len - 32) as *const __m256i) };
+    let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(tail, c1f), c1f)) as u32;
+    (m != 0).then(|| len - 32 + m.trailing_zeros() as usize)
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_backslash_avx2(ptr: *const u8, len: usize) -> Option<usize> {
+    use crate::x86_arch::*;
+    let bsv = _mm256_set1_epi8(b'\\' as i8);
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let v0 = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let v1 = unsafe { _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i) };
+        let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, bsv)) as u32;
+        if m0 != 0 {
+            return Some(i + m0.trailing_zeros() as usize);
+        }
+        let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, bsv)) as u32;
+        if m1 != 0 {
+            return Some(i + 32 + m1.trailing_zeros() as usize);
+        }
+        i += 64;
+    }
+    while i + 32 <= len {
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, bsv)) as u32;
+        if m != 0 {
+            return Some(i + m.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    let tail = unsafe { _mm256_loadu_si256(ptr.add(len - 32) as *const __m256i) };
+    let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(tail, bsv)) as u32;
+    (m != 0).then(|| len - 32 + m.trailing_zeros() as usize)
+}
+
 macro_rules! swar_find_byte {
-    ($fn_name:ident, $doc:literal, |$word:ident| $zero_expr:expr, $scalar_pred:expr) => {
+    ($fn_name:ident, $long_fn:ident, $avx2_fn:ident, $doc:literal, |$word:ident| $zero_expr:expr, $scalar_pred:expr) => {
+        #[inline(never)]
+        fn $long_fn(ptr: *const u8, len: usize, mut i: usize) -> Option<usize> {
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            if crate::detect::avx2() {
+                return unsafe { $avx2_fn(ptr.add(i), len - i) }.map(|r| i + r);
+            }
+            while i + 8 <= len {
+                let $word = u64::from_le(unsafe { (ptr.add(i) as *const u64).read_unaligned() });
+                let z = $zero_expr;
+                if z != 0 {
+                    return Some(i + ((z.trailing_zeros() >> 3) as usize));
+                }
+                i += 8;
+            }
+            if len >= 8 {
+                let $word =
+                    u64::from_le(unsafe { (ptr.add(len - 8) as *const u64).read_unaligned() });
+                let z = $zero_expr;
+                return (z != 0).then(|| len - 8 + ((z.trailing_zeros() >> 3) as usize));
+            }
+            while i < len {
+                if $scalar_pred(unsafe { *ptr.add(i) }) {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            None
+        }
+
         #[doc = $doc]
         #[inline(always)]
         pub(crate) fn $fn_name(slice: &[u8]) -> Option<usize> {
             let (len, ptr, mut i) = (slice.len(), slice.as_ptr(), 0usize);
+            if len >= 160 {
+                while i < 32 {
+                    let $word =
+                        u64::from_le(unsafe { (ptr.add(i) as *const u64).read_unaligned() });
+                    let z = $zero_expr;
+                    if z != 0 {
+                        return Some(i + ((z.trailing_zeros() >> 3) as usize));
+                    }
+                    i += 8;
+                }
+                return $long_fn(ptr, len, 32);
+            }
             while i + 8 <= len {
                 let $word = u64::from_le(unsafe { (ptr.add(i) as *const u64).read_unaligned() });
                 let z = $zero_expr;
@@ -319,13 +499,17 @@ macro_rules! swar_find_byte {
 }
 swar_find_byte!(
     find_ctrl_swar,
-    "SWAR scan for the first byte `< 0x20` inside `slice`.",
+    find_ctrl_long,
+    find_ctrl_avx2,
+    "SWAR/AVX2 scan for the first byte `< 0x20` inside `slice`.",
     |word| word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080,
     |b: u8| b < 0x20
 );
 swar_find_byte!(
     find_backslash_swar,
-    "SWAR scan for the first `b'\\\\'` inside `slice`.",
+    find_backslash_long,
+    find_backslash_avx2,
+    "SWAR/AVX2 scan for the first `b'\\\\'` inside `slice`.",
     |word| {
         let eq = word ^ 0x5C5C_5C5C_5C5C_5C5C;
         eq.wrapping_sub(0x0101_0101_0101_0101) & !eq & 0x8080_8080_8080_8080

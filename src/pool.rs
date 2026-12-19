@@ -457,19 +457,21 @@ mod imp {
                     unsafe { *slot.get() = Some(f(idx, &mut scratch)) };
                 }
             } else {
-                struct WorkerStates<S>(Vec<RefCell<S>>);
+                #[repr(align(64))]
+                struct CachePaddedCell<S>(RefCell<S>);
+                struct WorkerStates<S>(Vec<CachePaddedCell<S>>);
                 // SAFETY: each worker `wid` strictly indexes only `states.0[wid]`, and `S: Send` permits
                 // transferring ownership of `states` across threads while scoped.
                 unsafe impl<S: Send> Sync for WorkerStates<S> {}
 
                 let states = WorkerStates(
                     (0..self.n_workers)
-                        .map(|_| RefCell::new(S::default()))
+                        .map(|_| CachePaddedCell(RefCell::new(S::default())))
                         .collect(),
                 );
                 let (slots_ref, states_ref) = (&slots, &states);
                 self.scope_units(total, min_par_tasks, &|wid, tid| {
-                    let mut st = states_ref.0[wid].borrow_mut();
+                    let mut st = states_ref.0[wid].0.borrow_mut();
                     let val = f(tid, &mut st);
                     // SAFETY: `tid` is uniquely popped/stolen once per item across `scope_units`.
                     unsafe { *slots_ref.0[tid].get() = Some(val) };

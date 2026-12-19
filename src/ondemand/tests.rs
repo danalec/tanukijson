@@ -695,4 +695,33 @@ fn for_each_ndjson_lazy_batch_streams_windows_and_handles_edge_cases() {
     assert!(
         for_each_ndjson_lazy_batch("{\"a\":1}\n\"unterminated", &mut sc, |_| Ok(true)).is_err()
     );
+
+    let mut raw = Vec::new();
+    for i in 0..800u64 {
+        raw.extend_from_slice(
+            format!(
+                "{{\"id\":{i},\"label\":\"café 日本語😀_{i}\",\"pad\":\"0123456789abcdef0123456789abcdef\"}}"
+            )
+            .as_bytes(),
+        );
+        raw.push(b'\n');
+    }
+    assert!(raw.len() > 48 * 1024);
+    let (mut b_sum, mut b_cnt) = (0u64, 0usize);
+    super::for_each_ndjson_lazy_batch_bytes(&raw, &mut sc, |doc| {
+        doc.object_entries_choked(&ch, |_, _, v| {
+            b_sum += v.as_u64()?.unwrap();
+            b_cnt += 1;
+            Ok(false)
+        })?;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!((b_cnt, b_sum), (800, (0..800u64).sum()));
+    assert!(
+        super::for_each_ndjson_lazy_batch_bytes(b"   \n\x80\n", &mut sc, |_| Ok(true)).is_err()
+    );
+    let mut bad = raw;
+    bad.extend_from_slice(b"{\"id\":1,\"bad\":\"\xFF\"}\n");
+    assert!(super::for_each_ndjson_lazy_batch_bytes(&bad, &mut sc, |_| Ok(true)).is_err());
 }

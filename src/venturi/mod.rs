@@ -36,12 +36,14 @@
 //! }).unwrap();
 //! assert_eq!(hits, vec![2]);
 //! ```
+pub mod adaptive;
 pub mod batch;
 pub mod plan;
 pub mod projector;
 pub mod store;
 pub mod stripe;
 
+pub use adaptive::{AdaptiveQuery, AdaptiveStats, EngineRoute};
 pub use batch::{
     ColumnBatch, ColumnData, DEFAULT_BATCH_ROWS, DictCodes, DictGroupAcc, SelectionIter,
     SelectionMask,
@@ -49,7 +51,8 @@ pub use batch::{
 pub use plan::{ColKind, ColSpec, CompiledCol, PlanError, PlanHandle, ProjectionPlan};
 pub use projector::{
     ProjectorConfig, project_document, project_document_with_config, project_ndjson,
-    project_ndjson_par, project_ndjson_with_config, project_stream, project_stream_par,
+    project_ndjson_bytes, project_ndjson_par, project_ndjson_par_bytes, project_ndjson_with_config,
+    project_ndjson_with_config_bytes, project_stream, project_stream_par,
     project_stream_with_config,
 };
 pub use store::{
@@ -1484,6 +1487,66 @@ mod tests {
             // LazyVenturiQuery::top_k_f64 parity
             let (lazy_top5, _) = store.query_lazy().top_k_f64("/score", 5, true).unwrap();
             assert_eq!(lazy_top5, exp_f);
+        }
+
+        #[test]
+        fn project_ndjson_bytes_and_kcol_ordered_schema_shifts() {
+            use std::io::Write as _;
+            let plan = plan!(
+                ("/status", ColKind::DictStr),
+                ("/id", ColKind::U64),
+                ("/latency_us", ColKind::I64),
+            );
+            let mut raw = Vec::new();
+            for i in 0..800u64 {
+                if i < 400 {
+                    // Field order matches reversed plan order cleanly
+                    let _ = writeln!(
+                        raw,
+                        "{{\"id\":{i},\"status\":\"ok\",\"latency_us\":{},\"msg\":\"日本語😀\"}}",
+                        i * 10
+                    );
+                } else if i == 400 {
+                    // Mid-stream schema reorder
+                    raw.extend_from_slice(b"{\"latency_us\":4000,\"id\":400,\"status\":\"err\"}\n");
+                } else if i == 401 {
+                    // Missing field row without losing locked order
+                    raw.extend_from_slice(b"{\"latency_us\":4010,\"id\":401}\n");
+                } else {
+                    let _ = writeln!(
+                        raw,
+                        "{{\"latency_us\":{},\"id\":{i},\"status\":\"ok\"}}",
+                        i * 10
+                    );
+                }
+            }
+            let mut sc = ParserScratch::new();
+            let mut batch = ColumnBatch::with_capacity(&plan, 256);
+            let mut count = 0usize;
+            let mut id_sum = 0u64;
+            let mut lat_sum = 0i64;
+            project_ndjson_bytes(&raw, &plan, &mut sc, &mut batch, |b| {
+                count += b.len();
+                let sel = b.all_selected();
+                id_sum += b.sum_u64(1, &sel);
+                lat_sum += b.sum_i64(2, &sel);
+            })
+            .unwrap();
+            assert_eq!(count, 800);
+            assert_eq!(id_sum, (0..800u64).sum::<u64>());
+            assert_eq!(lat_sum, (0..800i64).sum::<i64>() * 10);
+
+            let par_sums =
+                project_ndjson_par_bytes(&raw, &plan, &ProjectorConfig::default(), |b| {
+                    let sel = b.all_selected();
+                    b.sum_i64(2, &sel)
+                })
+                .unwrap();
+            assert_eq!(par_sums.into_iter().sum::<i64>(), lat_sum);
+
+            let mut bad = raw.clone();
+            bad.extend_from_slice(b"{\"id\":999,\"status\":\"\xFF\"}\n");
+            assert!(project_ndjson_bytes(&bad, &plan, &mut sc, &mut batch, |_| {}).is_err());
         }
     }
 }

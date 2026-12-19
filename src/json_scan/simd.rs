@@ -290,15 +290,12 @@ mod x512 {
                         _mm512_loadu_si512(src.add(at + 64) as _),
                     );
                     if S::NEEDS_NON_ASCII {
-                        if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                            if $emit_sentinels {
-                                utf8_ck.feed_ascii();
+                        if $emit_sentinels {
+                            if utf8_ck.feed_pair(v0, v1) {
+                                has_na = true;
                             }
-                        } else {
+                        } else if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) != 0 {
                             has_na = true;
-                            if $emit_sentinels {
-                                utf8_ck.check_pair(v0, v1);
-                            }
                         }
                     }
                     let (r0, r1) = (
@@ -505,16 +502,12 @@ use super::*;
             let v0 = _mm256_loadu_si256(p as _);
             let v1 = _mm256_loadu_si256(p.add(32) as _);
             if na {
-                if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
-                    if check_utf8 {
-                        utf8_ck.feed_ascii();
+                if check_utf8 {
+                    if utf8_ck.feed_pair(v0, v1) {
+                        *has_na = true;
                     }
-                } else {
+                } else if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) != 0 {
                     *has_na = true;
-                    if check_utf8 {
-                        utf8_ck.check_block(v0);
-                        utf8_ck.check_block(v1);
-                    }
                 }
             }
             join2_block(cls32_avx2_vec(v0, ws_t, op_t, b), cls32_avx2_vec(v1, ws_t, op_t, b), false)

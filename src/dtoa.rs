@@ -109,14 +109,114 @@ unsafe fn store16_from(p: *mut u8, d: &Digits16, digit17: u8, offset: usize) {
 }
 /// Write two `f64` values separated by `b','` into `dst` (for numeric float array formatting).
 ///
+/// Interleaves the independent 192-bit `to_decimal` + `to_digits16` pipelines for both normal
+/// finite `f64` values so out-of-order execution hides multiplier and table-lookup latency.
+///
 /// # Safety
 /// `dst` must point to at least `2 * F64_BUF_SLACK + 1` writable bytes.
 #[inline(always)]
 pub(crate) unsafe fn write_f64_pair_ptr(dst: *mut u8, a: f64, b: f64) -> *mut u8 {
+    let ba = a.to_bits();
+    let bb = b.to_bits();
+    let exp_a = ((ba >> NUM_SIG_BITS) & 0x7FF) as i32;
+    let exp_b = ((bb >> NUM_SIG_BITS) & 0x7FF) as i32;
+    if exp_a != 0 && exp_a != 0x7FF && exp_b != 0 && exp_b != 0x7FF {
+        let sig_a = ba & (IMPLICIT_BIT - 1);
+        let sig_b = bb & (IMPLICIT_BIT - 1);
+        let dec_a = to_decimal(sig_a | IMPLICIT_BIT, exp_a, sig_a != 0 || exp_a == 1);
+        let dec_b = to_decimal(sig_b | IMPLICIT_BIT, exp_b, sig_b != 0 || exp_b == 1);
+        let (da, nd_a, d17_a, le_a) = prepare_digits(&dec_a);
+        let (db, nd_b, d17_b, le_b) = prepare_digits(&dec_b);
+        unsafe {
+            let mut p = dst;
+            *p = b'-';
+            p = p.add((ba >> 63) as usize);
+            p = format_prepared(p, &da, nd_a, d17_a, le_a);
+            *p = b',';
+            p = p.add(1);
+            *p = b'-';
+            p = p.add((bb >> 63) as usize);
+            return format_prepared(p, &db, nd_b, d17_b, le_b);
+        }
+    }
     unsafe {
-        let p = write_f64_bits_raw(dst, a.to_bits());
+        let p = write_f64_bits_raw(dst, ba);
         *p = b',';
-        write_f64_bits_raw(p.add(1), b.to_bits())
+        write_f64_bits_raw(p.add(1), bb)
+    }
+}
+
+#[inline(always)]
+fn prepare_digits(dec: &ShortestDecimal) -> (Digits16, usize, u8, i32) {
+    let has_extra_digit = dec.sig >= 1_000_000_000_000_000u64;
+    let last_digit = dec.last_digit;
+    let sig16 = if has_extra_digit {
+        dec.sig
+    } else {
+        dec.sig * 10 + u64::from(last_digit)
+    };
+    let digit17 = b'0' + if has_extra_digit { last_digit as u8 } else { 0 };
+    let lead_exp = dec.exp + 15 + i32::from(has_extra_digit);
+    let digits = to_digits16(sig16);
+    let num_digits = if dec.has_last_digit {
+        16 + usize::from(has_extra_digit)
+    } else {
+        digits.trimmed_length
+    };
+    (digits, num_digits, digit17, lead_exp)
+}
+
+#[inline(always)]
+unsafe fn format_prepared(
+    dst: *mut u8,
+    digits: &Digits16,
+    num_digits: usize,
+    digit17: u8,
+    lead_exp: i32,
+) -> *mut u8 {
+    let point = lead_exp + 1;
+    unsafe {
+        #[cfg(target_endian = "little")]
+        if num_digits <= 8 {
+            if (1..=7).contains(&point) {
+                let pu = point as usize;
+                (dst as *mut u64).write_unaligned(digits.hi);
+                (dst.add(pu + 1) as *mut u64).write_unaligned(digits.hi >> (pu * 8));
+                *dst.add(pu) = b'.';
+                return dst.add(1 + num_digits.max(pu + 1));
+            }
+            if (-3..=0).contains(&point) {
+                core::ptr::copy_nonoverlapping(b"0.000000".as_ptr(), dst, 8);
+                let p = dst.add((2 - point) as usize);
+                (p as *mut u64).write_unaligned(digits.hi);
+                return p.add(num_digits);
+            }
+        }
+        if (1..=15).contains(&point) {
+            let pu = point as usize;
+            store16(dst, digits);
+            store16_from(dst.add(pu + 1), digits, digit17, pu);
+            *dst.add(pu) = b'.';
+            return dst.add(1 + num_digits.max(pu + 1));
+        }
+        if point == 16 {
+            store16(dst, digits);
+            *dst.add(16) = b'.';
+            *dst.add(17) = if num_digits == 17 { digit17 } else { b'0' };
+            return dst.add(18);
+        }
+        if (-3..=0).contains(&point) {
+            core::ptr::copy_nonoverlapping(b"0.000000".as_ptr(), dst, 8);
+            let p = dst.add((2 - point) as usize);
+            store16(p, digits);
+            *p.add(16) = digit17;
+            return p.add(num_digits);
+        }
+        store16(dst.add(1), digits);
+        *dst.add(17) = digit17;
+        *dst = digits.hi.to_ne_bytes()[0];
+        *dst.add(1) = b'.';
+        write_rust_exponent(dst.add(num_digits + usize::from(num_digits > 1)), lead_exp)
     }
 }
 struct ShortestDecimal {
@@ -263,65 +363,8 @@ pub(crate) unsafe fn write_f64_bits_raw(mut dst: *mut u8, bits: u64) -> *mut u8 
             bin_sig != 0 || raw_exp == 1,
         )
     };
-    let has_extra_digit = dec.sig >= 1_000_000_000_000_000u64;
-    let last_digit = dec.last_digit;
-    let sig16 = if has_extra_digit {
-        dec.sig
-    } else {
-        dec.sig * 10 + u64::from(last_digit)
-    };
-    let digit17 = b'0' + if has_extra_digit { last_digit as u8 } else { 0 };
-    let lead_exp = dec.exp + 15 + i32::from(has_extra_digit);
-    let digits = to_digits16(sig16);
-    let num_digits = if dec.has_last_digit {
-        16 + usize::from(has_extra_digit)
-    } else {
-        digits.trimmed_length
-    };
-    let point = lead_exp + 1;
-    unsafe {
-        #[cfg(target_endian = "little")]
-        if num_digits <= 8 {
-            if (1..=7).contains(&point) {
-                let pu = point as usize;
-                (dst as *mut u64).write_unaligned(digits.hi);
-                (dst.add(pu + 1) as *mut u64).write_unaligned(digits.hi >> (pu * 8));
-                *dst.add(pu) = b'.';
-                return dst.add(1 + num_digits.max(pu + 1));
-            }
-            if (-3..=0).contains(&point) {
-                core::ptr::copy_nonoverlapping(b"0.000000".as_ptr(), dst, 8);
-                let p = dst.add((2 - point) as usize);
-                (p as *mut u64).write_unaligned(digits.hi);
-                return p.add(num_digits);
-            }
-        }
-        if (1..=15).contains(&point) {
-            let pu = point as usize;
-            store16(dst, &digits);
-            store16_from(dst.add(pu + 1), &digits, digit17, pu);
-            *dst.add(pu) = b'.';
-            return dst.add(1 + num_digits.max(pu + 1));
-        }
-        if point == 16 {
-            store16(dst, &digits);
-            *dst.add(16) = b'.';
-            *dst.add(17) = if num_digits == 17 { digit17 } else { b'0' };
-            return dst.add(18);
-        }
-        if (-3..=0).contains(&point) {
-            core::ptr::copy_nonoverlapping(b"0.000000".as_ptr(), dst, 8);
-            let p = dst.add((2 - point) as usize);
-            store16(p, &digits);
-            *p.add(16) = digit17;
-            return p.add(num_digits);
-        }
-        store16(dst.add(1), &digits);
-        *dst.add(17) = digit17;
-        *dst = digits.hi.to_ne_bytes()[0];
-        *dst.add(1) = b'.';
-        write_rust_exponent(dst.add(num_digits + usize::from(num_digits > 1)), lead_exp)
-    }
+    let (digits, num_digits, digit17, lead_exp) = prepare_digits(&dec);
+    unsafe { format_prepared(dst, &digits, num_digits, digit17, lead_exp) }
 }
 #[cfg(test)]
 mod tests {

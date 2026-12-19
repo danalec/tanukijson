@@ -11,7 +11,7 @@ use super::tape::{Tape, parse_tape_bytes_into};
 #[cfg(feature = "dom")]
 use super::value::Arena;
 use core::str;
-#[cfg(any(feature = "dom", feature = "venturi"))]
+#[cfg(feature = "dom")]
 use std::string::String;
 use std::{io, path::Path, vec::Vec};
 #[derive(Default)]
@@ -226,18 +226,8 @@ impl<'a> ColumnBatchStreamIter<'a> {
                 }
             }
             self.pos = scan;
-            let s = match str::from_utf8(&self.input[start..scan]) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Some(Err(JsonParseError {
-                        message: String::from("Invalid UTF-8 in stream input"),
-                        line: 1,
-                        col: 1,
-                    }));
-                }
-            };
-            match crate::venturi::projector::project_ndjson_single_batch(
-                s,
+            match crate::venturi::projector::project_ndjson_single_batch_bytes(
+                &self.input[start..scan],
                 self.plan,
                 self.cfg,
                 &mut self.scratch,

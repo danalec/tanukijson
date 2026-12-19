@@ -1202,21 +1202,29 @@ impl Predicate {
 #[inline(always)]
 fn fold_sparse_op(op: QueryOp<'_>, kind: ColKind, raw: u64, acc: &mut QueryAcc) {
     match (op, kind) {
-        (QueryOp::CollectU64(_), ColKind::U64) => acc.u64s.push(raw),
+        (QueryOp::CollectU64(_), ColKind::U64) => crate::bpath_prim::fast_push(&mut acc.u64s, raw),
         (QueryOp::CollectU64(_), ColKind::I64) => {
             if let Ok(v) = u64::try_from(raw as i64) {
-                acc.u64s.push(v);
+                crate::bpath_prim::fast_push(&mut acc.u64s, v);
             }
         }
-        (QueryOp::CollectI64(_), ColKind::I64) => acc.i64s.push(raw as i64),
+        (QueryOp::CollectI64(_), ColKind::I64) => {
+            crate::bpath_prim::fast_push(&mut acc.i64s, raw as i64);
+        }
         (QueryOp::CollectI64(_), ColKind::U64) => {
             if let Ok(v) = i64::try_from(raw) {
-                acc.i64s.push(v);
+                crate::bpath_prim::fast_push(&mut acc.i64s, v);
             }
         }
-        (QueryOp::CollectF64(_), ColKind::F64) => acc.f64s.push(f64::from_bits(raw)),
-        (QueryOp::CollectF64(_), ColKind::I64) => acc.f64s.push((raw as i64) as f64),
-        (QueryOp::CollectF64(_), ColKind::U64) => acc.f64s.push(raw as f64),
+        (QueryOp::CollectF64(_), ColKind::F64) => {
+            crate::bpath_prim::fast_push(&mut acc.f64s, f64::from_bits(raw));
+        }
+        (QueryOp::CollectF64(_), ColKind::I64) => {
+            crate::bpath_prim::fast_push(&mut acc.f64s, (raw as i64) as f64);
+        }
+        (QueryOp::CollectF64(_), ColKind::U64) => {
+            crate::bpath_prim::fast_push(&mut acc.f64s, raw as f64);
+        }
         (QueryOp::SumI64(_), ColKind::I64 | ColKind::U64) => {
             acc.sum_i64 = acc.sum_i64.wrapping_add(raw as i64);
         }
@@ -1318,16 +1326,28 @@ enum QueryOp<'t> {
 }
 
 impl<'t> QueryOp<'t> {
-    fn target_specs(self) -> Vec<(&'t str, ColKind)> {
+    #[inline]
+    fn target_specs(self) -> crate::bpath_prim::SmallBuf<(&'t str, ColKind), 2> {
+        let mut out = crate::bpath_prim::SmallBuf::new();
         match self {
-            Self::Count | Self::ReconstructRows => Vec::new(),
-            Self::CollectU64(p) | Self::SumU64(p) | Self::MinMaxU64(p) => vec![(p, ColKind::U64)],
-            Self::CollectI64(p) | Self::SumI64(p) | Self::MinMaxI64(p) => vec![(p, ColKind::I64)],
-            Self::CollectF64(p) | Self::SumF64(p) | Self::MinMaxF64(p) => vec![(p, ColKind::F64)],
-            Self::CollectStr(p) => vec![(p, ColKind::RawStr)],
-            Self::GroupCount(p) => vec![(p, ColKind::DictStr)],
-            Self::GroupSumI64(g, v) => vec![(g, ColKind::DictStr), (v, ColKind::I64)],
+            Self::Count | Self::ReconstructRows => {}
+            Self::CollectU64(p) | Self::SumU64(p) | Self::MinMaxU64(p) => {
+                out.push((p, ColKind::U64));
+            }
+            Self::CollectI64(p) | Self::SumI64(p) | Self::MinMaxI64(p) => {
+                out.push((p, ColKind::I64));
+            }
+            Self::CollectF64(p) | Self::SumF64(p) | Self::MinMaxF64(p) => {
+                out.push((p, ColKind::F64));
+            }
+            Self::CollectStr(p) => out.push((p, ColKind::RawStr)),
+            Self::GroupCount(p) => out.push((p, ColKind::DictStr)),
+            Self::GroupSumI64(g, v) => {
+                out.push((g, ColKind::DictStr));
+                out.push((v, ColKind::I64));
+            }
         }
+        out
     }
 }
 
@@ -2111,6 +2131,34 @@ impl<'a> VenturiQuery<'a> {
     }
 
     fn try_fused_1bit_sparse_eval(
+        &self,
+        stripe_idx: usize,
+        entry: &StripeCatalogEntry,
+        op: QueryOp<'_>,
+        acc: &mut QueryAcc,
+    ) -> Result<Option<(usize, u64, usize)>, StoreError> {
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        if crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
+            unsafe fn run_bmi(
+                q: &VenturiQuery<'_>,
+                stripe_idx: usize,
+                entry: &StripeCatalogEntry,
+                op: QueryOp<'_>,
+                acc: &mut QueryAcc,
+            ) -> Result<Option<(usize, u64, usize)>, StoreError> {
+                q.try_fused_1bit_sparse_eval_core(stripe_idx, entry, op, acc)
+            }
+            return unsafe { run_bmi(self, stripe_idx, entry, op, acc) };
+        }
+        self.try_fused_1bit_sparse_eval_core(stripe_idx, entry, op, acc)
+    }
+
+    #[inline(always)]
+    fn try_fused_1bit_sparse_eval_core(
         &self,
         stripe_idx: usize,
         entry: &StripeCatalogEntry,

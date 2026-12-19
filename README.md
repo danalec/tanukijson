@@ -5,7 +5,7 @@
 <h1 align="center"><a href="https://youtu.be/2DVE9H8IwR4">tanukijson</a></h1>
 
 <p align="center">
-  Zero-dependency <code>std</code> and <code>#![no_std] + alloc</code> Rust — runtime-dispatched multi-core SIMD JSON engine
+  Zero-third-party-dependency <code>std</code> and <code>#![no_std] + alloc</code> Rust — runtime-dispatched multi-core SIMD JSON, columnar &amp; graph engine
 </p>
 
 <p align="center">
@@ -15,75 +15,92 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
 </p>
 
-Fast, self-contained JSON engine written in zero-dependency Rust. It builds as a full `std` crate (multi-core `WorkerPool`, streaming I/O, mmap, Tesla and Venturi engines) or as a `#![no_std] + alloc` core for bare-metal and WASM targets, with zero external dependencies by default in both configurations. At runtime it automatically dispatches the fastest SIMD kernels available on your hardware (AVX-512, AVX2, SSE4.2, NEON, WASM `simd128`, or portable SWAR) and scales across cores with a built-in `WorkerPool`.
+Fast, self-contained JSON engine written in 100% zero-third-party-dependency Rust across **every** feature combination (`--no-default-features`, `default`, and `--all-features`). Default features (`std`, `dom`, `query`, `tesla`, `venturi`, `graph-simd`) ship only first-party Apache-2.0 crates (`tanukijson` + `bpath-simd v0.2.1`) with zero external dependencies, while `default-features = false` builds a 0-crate `#![no_std] + alloc` core (including the native typed `codec` + `derive_json!`) for bare-metal and WASM targets. At runtime it automatically dispatches the fastest SIMD kernels available on your hardware (AVX-512, AVX2, SSE4.2, NEON, WASM `simd128`, or portable SWAR) and scales across cores with a built-in `WorkerPool`.
 
 ## Highlights
 
-- **Fused Keiser-Lemire SIMD UTF-8 Validation:** Runtime-dispatched `AVX-512BW` / `AVX2` / `NEON` / 64-bit SWAR Keiser-Lemire state machines fused directly into Stage 1 (`json_scan`), so `&[u8]` entry points validate UTF-8 in the same pass as structural tokenization (`minify_bytes_checked`, `parse_tape_bytes_into`, `TokenOndemand::from_bytes`, `LazyOndemand::from_bytes`, and the standalone `validate_utf8`).
-- **`#![no_std] + alloc` Core:** `default-features = false` builds a bare-metal `no_std + alloc` crate (`x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown`) with optional `dom`, `query`, and `serde` layers on top, still with zero external dependencies.
-- **Tape & DOM Parsing:** Pick between a zero-copy 8B/word borrowed `Tape`, a reusable SOA `FlatArena`, or a classic interned `Arena` (via both `&str` and UTF-8-validated `&[u8]` entry points like `parse_tape_bytes_into` and `parse_flat_bytes_into`).
+- **Fused Keiser-Lemire SIMD UTF-8 Validation:** Runtime-dispatched `AVX-512BW` / `AVX2` / `NEON` / 64-bit SWAR Keiser-Lemire state machines fused directly into Stage 1 (`json_scan`), so `&[u8]` entry points validate UTF-8 in the same pass as structural tokenization (`minify_bytes_checked`, `parse_tape_bytes_into`, `parse_flat_bytes_into`, `TokenOndemand::from_bytes`, `LazyOndemand::from_bytes`, `codec::from_slice`, `codec::for_each_ndjson`, `for_each_ndjson_tape_batch_bytes`, `for_each_ndjson_lazy_batch_bytes`, `for_each_ndjson_token_batch_bytes`, `project_ndjson_bytes`, `project_ndjson_par_bytes`, `project_ndjson_with_config_bytes`, and standalone `validate_utf8`).
+- **`#![no_std] + alloc` Core & 100% Zero Third-Party Crates:** Every feature combination (`--no-default-features`, `default`, `--all-features`) compiles zero third-party crates (enforced in CI over `Cargo.toml` and `Cargo.lock`). `default-features = false` builds a 0-crate bare-metal `no_std + alloc` core (`x86_64-unknown-none`, `aarch64-unknown-none`, `wasm32-unknown-unknown`) including `tape`, `ondemand`, `minify`, `writer`, `jsonc`, and `codec`, with optional `dom` and `query` layers; `--no-default-features --features graph` selects portable AVX2-free `bpath v0.2.1`.
+- **Built-In Ultra-Fast Typed Codec (`tanukijson::codec` + `derive_json!`, zero proc-macros):** Always available in both `no_std + alloc` and `std` without `serde` or `syn`/`quote`/`proc-macro2`. `derive_json!` compiles in-order `"field":` headers to speculative 1-instruction immediate word compares over `TokenOndemand` (falling back seamlessly to out-of-order scanning + 4-way MLP subtree skipping) and fuses `{"field":` / `,"field":` headers at compile time into direct raw-pointer stores (`37.2 ns/doc` / `4.44 GB/s` single-struct encode, `90.3 ns/doc` / `1.83 GB/s` zero-copy decode, `6.18 GB/s` / `41.2M rows/s` `decode_ndjson_par`, `6.64 GB/s` / `44.3M rows/s` `encode_ndjson_par`).
+- **Tape & DOM Parsing:** Pick between a zero-copy 8B/word borrowed `Tape`, a reusable SOA `FlatArena`, or a classic interned `Arena` (via both `&str` and single-pass UTF-8-validated `&[u8]` entry points like `parse_tape_bytes_into` and `parse_flat_bytes_into`).
 - **Lazy On-Demand Navigation:** Skip untouched objects and arrays cleanly at bitmask/token speed with `TokenOndemand`, `LazyOndemand`, `Ondemand`, and `KeyChoker`.
 - **Standard Queries:** Navigate any representation with RFC 6901 JSON Pointer and RFC 9535 JSONPath, including zero-DOM streaming JSONPath evaluated directly over Stage-1 `TokenOndemand` (`CompiledJsonPath::query_ondemand_raw`, `query_ondemand_bytes_raw`, `for_each_ondemand`) with the full selector set (negative indices and slices, unions, recursive descent) and no `Tape` or `Arena` built.
-- **Fast Output:** Serialize borrowed strings without re-scanning (`to_string`, `TapeValue::to_json_string`), strip whitespace with `minify`, and emit zero-DOM streaming output through `JsonWriter` (compact and pretty, with NDJSON `finish_line()`) or `JsonIoWriter` (a 64 KiB auto-flushing `std::io::Write` sink).
-- **Opt-in SIMD JSONC & RFC 7396 JSON Merge Patch (`jsonc`):** Offset-preserving BOM, comment, and trailing-comma stripping (`strip_jsonc`, `strip_jsonc_in_place`, `parse_tape_jsonc_in_place`, `parse_jsonc`), surgical comment-preserving edits (`set_jsonc_field`, `remove_jsonc_field`), and RFC 7396 JSON Merge Patch (`merge_patch_json`, `merge_patch_jsonc_preserving`, `merge_patch_arena`).
-- **Optional Zero-Copy `serde` Bridge (`features = ["serde"]`):** `tanukijson::serde::{from_str, from_slice, from_jsonc_str, to_string, to_string_pretty, to_vec, to_writer}` streams directly over `TokenOndemand` and `JsonWriter`, borrowing `&'de str` zero-copy; default features remain 100% zero external dependencies.
+- **Fast Output:** Serialize borrowed strings without re-scanning (`to_string`, `TapeValue::to_json_string`), format float pairs through 2-way software-pipelined `write_f64_pair_ptr`, strip whitespace with `minify`, and emit zero-DOM streaming output through `JsonWriter` (compact and pretty, with NDJSON `finish_line()`) or `JsonIoWriter` (a 64 KiB auto-flushing `std::io::Write` sink).
+- **SIMD JSONC, Rule 0 `AutoFormat` Routing & RFC 7396 JSON Merge Patch (`jsonc`):** Offset-preserving BOM, comment, and trailing-comma stripping (`strip_jsonc`, `strip_jsonc_in_place`, `parse_tape_jsonc_in_place`, `parse_jsonc`), zero-overhead Rule 0 `AutoFormat` JSON/JSONC auto-routing (`parse_tape_auto_in_place`, `parse_flat_auto`, `parse_flat_auto_bytes_into`, `parse_auto`, `parse_auto_bytes`), surgical comment-preserving edits (`set_jsonc_field`, `remove_jsonc_field`), and RFC 7396 JSON Merge Patch (`merge_patch_json`, `merge_patch_jsonc_preserving`, `merge_patch_arena`).
 - **Tesla Valve NDJSON Prefiltering:** Filter selective NDJSON streams and indexed `.tvj` packs before parsing with zero false negatives (`tesla`).
-- **Venturi Vertical / Columnar Engine:** Project RFC 6901 paths + array indices via Stage-1 Subtree Vaulting (with inline key prediction and hoisted 1-column specialization) into L1/L2 `ColumnBatch` SoA batches (`venturi`) and v2 `.tvs`/`.tvc` stripes (`DiskFile` + `BoundedFilePool`, `Mmap`, saturated-early-exit 512-bit Bloom / `JsonSig512` `ZoneMap`s, `FOR`/`DELTA`/`RLE`/stack-hashed `INT_DICT`, `SparseU64Reader`, cross-signedness fused 1-bit sparse filter evaluation, direct code-indexed `GROUP BY`, `Arc`-backed `ColCache`, append-only hot tail, and Lazy Cracking).
+- **Venturi Vertical / Columnar Engine:** Project RFC 6901 paths + array indices via Stage-1 Subtree Vaulting (with inline key prediction and hoisted 1-column specialization) into L1/L2 `ColumnBatch` SoA batches (`venturi`, including single-pass UTF-8 `&[u8]` `project_ndjson_bytes`, `project_ndjson_par_bytes`, and `project_ndjson_with_config_bytes`) and v2 `.tvs`/`.tvc` stripes (`DiskFile` + `BoundedFilePool`, `Mmap`, saturated-early-exit 512-bit Bloom / `JsonSig512` `ZoneMap`s, `FOR`/`DELTA`/`RLE`/stack-hashed `INT_DICT`, `SparseU64Reader`, cross-signedness fused 1-bit sparse filter evaluation, direct code-indexed `GROUP BY`, `Arc`-backed `ColCache`, append-only hot tail, and Lazy Cracking).
+- **Adaptive Tesla-Venturi-JSONC Router (`AdaptiveQuery`):** Automatic multi-engine query planner (`EngineRoute`) combining Rule 0 JSONC auto-fallback (`AutoFormat`) -> topology detection (`StreamVault` for root arrays / pretty-printed JSON) -> 64-line L1 pilot selectivity calibration -> `TeslaDiode` (when selective) vs `VenturiLaminar` (full single-pass columnar projection).
 - **Tesla-Venturi Hybrid Queries:** Prune structured columns in `VenturiStore` (`where_dict_eq`, typed `ZoneMap`s), run `ZoneMap`-pruned `top_k_{u64,i64,f64}` queries via SoA 4-ary `Heap4`, and filter raw text predicates with Tesla `JsonSig512`/`JsonMask` (`where_raw_contains`, zero-copy lowered onto `DictStr`), with optional on-demand cracking via `VenturiStore::open_lazy`.
-- **Optional Zero-DOM Graph Engine (`graph` / `graph-simd`):** Project NDJSON edge lists, shredded `VenturiStore` columns, or GeoJSON `LineString`s directly into `CsrGraph` without building a DOM, run sub-millisecond `shortest_path`, `driving_distance`, `k_nearest`, weighted `voronoi`, and parallel `od_cost_matrix_par` via `bpath` / runtime-auto-detecting `bpath-simd`, or auto-cluster `.tvj` packs via `PackBuilder::add_ndjson_auto_clustered`.
+- **Default Zero-DOM Graph Engine (`graph-simd` / `bpath-simd v0.2.1`, or portable `graph` / `bpath v0.2.1`):** Project NDJSON edge lists (`from_ndjson_edges`, `from_ndjson_edges_bytes`, parallel `from_ndjson_u32_edges`, `from_ndjson_u32_edges_bytes`), shredded `VenturiStore` columns (`from_venturi_store`), or GeoJSON `LineString`s (`from_geojson_linestrings`, `from_geojson_linestrings_bytes`) directly into `CsrGraph` without building a DOM. Includes `BiCsrGraph` (`shortest_path_bidirectional`), 16-landmark `Landmarks` (`shortest_path_alt`, **`0.035 ms/query` `shortest_path_bidirectional_alt`**), 8 B/arc `f32` `CompactGraph` (`-46.9%` RAM, `sssp_compact` `1.093 ms`), automatic provably admissible GeoJSON A\* (`shortest_path_geo_astar`, `shortest_path_coords_astar`), edge-based turn penalties (`TurnTable`, `shortest_path_with_turns`), FIFO time-dependent routing (`PiecewiseLinearProfile`, `shortest_path_time_dependent`), `driving_distance`, `k_nearest`, SoA `Dial2` AVX-512 `voronoi` / `voronoi_into`, `od_cost_matrix_par`, and `PackBuilder::add_ndjson_auto_clustered`.
 
-## Performance Highlights (`v0.6.0`, CachyOS, AMD Ryzen 7 255, AVX-512 vs `simdjson` AVX-512)
+## Performance Highlights (`v0.7.0`, CachyOS, AMD Ryzen 7 255, AVX-512 vs `simdjson` AVX-512)
 
-> Measured natively on `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`, `AMD Ryzen 7 255 w/ Radeon 780M Graphics`, 5 cores / 10 threads, runtime-dispatched AVX-512, `tmpfs`, `HEAD 0978288`, `2026-12-18T13:24:36Z`). Both use single-TU unity / `LTO=thin` `-march=native` (`-C target-cpu=native`) builds, equal thread counts (`threads=10`), pre-warmed persistent pools, and identical checksums ([benchmarks.md](docs/benchmarks.md)).
+> Measured natively on `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`, `AMD Ryzen 7 255 w/ Radeon 780M Graphics`, 5 cores / 10 threads, runtime-dispatched AVX-512, `tmpfs`, `HEAD 5a83eae`, `2026-12-19T03:49:19Z`). Both use single-TU unity / `LTO=thin` `-march=native` (`-C target-cpu=native`) builds, equal thread counts (`threads=10`), pre-warmed persistent pools, and identical checksums ([benchmarks.md](docs/benchmarks.md)).
 
 ### Single-Document Parser vs Parser (`&[u8]` UTF-8 validated vs `&str` pre-validated)
 
 | Workload | `tanukijson` (`&[u8]`) | `tanukijson` (`&str`) | `simdjson` (`AVX-512`) | Ratio (`&[u8]` / `&str`) |
 | :--- | ---: | ---: | ---: | ---: |
-| Stage 1 Structural Tokens (14-corpus geomean) | **`14.27 GB/s`** | **`15.46 GB/s`** | `13.25 GB/s` | **`1.08x`** / **`1.17x`** (`s1_slim`: `14.83 GB/s`) |
-| Full DOM Parse (14-corpus geomean, `Tape`) | **`2.97 GB/s`** | **`3.05 GB/s`** | `2.66` padded / `2.23` unpad | **`1.12x`** / **`1.15x`** pad (**`1.33x`** / **`1.37x`** unpad) |
-| SIMD Minify (14-corpus geomean) | `26.09 GB/s` | **`29.07 GB/s`** | `26.46 GB/s` | `0.99x` / **`1.10x`** |
-| Compact Serialize DOM (14-corpus geomean, `Tape`) | `(from Tape)` | **`3.28 GB/s`** | `1.74 GB/s` | **`1.89x`** (wins **`13/14`**) |
-| `distinct_user_id` (`twitter.json`, 115 IDs) | `6.84 GB/s` (`tok`) | **`7.12 GB/s`** (`tok`) | `6.90 GB/s` (`od`) | `0.99x` / **`1.03x`** |
-| `top_tweet` (`twitter.json`) | `4.29 GB/s` (`tok`) | `4.50 GB/s` (`tok`) | `9.40 GB/s` (`od`) | `0.46x` / `0.48x` (`Lazy`: `5.57` / `5.86 GB/s` → `0.59x` / `0.62x`) |
-| `find_tweet` (`twitter.json`) | `10.07 GB/s` (`tok`) | `10.88 GB/s` (`tok`) | `13.77 GB/s` (`od`) | `0.73x` / `0.79x` |
-| `partial_tweets` (`twitter.json`, 100 docs) | `6.01 GB/s` (`tok`) | `8.97 GB/s` (`tok`) | `9.07 GB/s` (`od`) | `0.66x` / `0.99x` |
-| JSON Pointer (`twitter` / `citm`) | **`12.75`** / `14.95 GB/s` (`Lazy`) | **`13.76`** / `15.38 GB/s` (`Lazy`) | `9.07` / `15.41` (`od`) | **`1.41x`**/`0.97x` (`&[u8]`), **`1.52x`**/`1.00x` (`&str`; `tok` `8.89`/`15.52` → `0.98x`/`1.01x`, `9.65`/`15.88` → `1.06x`/`1.03x`) |
-| `canada_coords` (`canada.json`, `for_each_f64_pair`) | **`1.74 GB/s`** (`pair`) | **`1.75 GB/s`** (`pair`) | `1.52 GB/s` (`od`) | **`1.14x`** / **`1.15x`** (generic: `1.51` / `1.51 GB/s` → `0.99x` / `0.99x`) |
+| Stage 1 Structural Tokens (14-corpus geomean) | **`14.25 GB/s`** | **`14.75 GB/s`** | `13.51 GB/s` | **`1.05x`** / **`1.09x`** |
+| Full DOM Parse (14-corpus geomean, `Tape`) | **`2.79 GB/s`** | **`2.81 GB/s`** | `2.65` padded / `2.23` unpad | **`1.05x`** / **`1.06x`** pad (**`1.25x`** / **`1.26x`** unpad) |
+| SIMD Minify (14-corpus geomean) | `24.31 GB/s` | `27.29 GB/s` | `28.18 GB/s` | `0.86x` / `0.97x` |
+| Compact Serialize DOM (14-corpus geomean, `Tape`) | `(from Tape)` | **`3.30 GB/s`** | `1.93 GB/s` | **`1.71x`** (2-way pipelined `write_f64_pair_ptr`) |
+| `distinct_user_id` (`twitter.json`, 115 IDs) | `6.51 GB/s` (`tok`) | `6.97 GB/s` (`tok`) | `9.53 GB/s` (`od`) | `0.68x` / `0.73x` (`tape`: `2.73` vs `dom` `4.39`) |
+| `top_tweet` (`twitter.json`) | `8.71 GB/s` (`tok`) | **`9.56 GB/s`** (`tok`) | `9.53 GB/s` (`od`) | `0.91x` / **`1.00x`** (`tape`: **`4.51`** vs `dom` `4.48`) |
+| `find_tweet` (`twitter.json`) | `13.47 GB/s` (`tok`) | **`15.21 GB/s`** (`tok`) | `13.88 GB/s` (`od`) | `0.97x` / **`1.10x`** (`tape`: **`5.19`** vs `dom` `4.62`) |
+| `partial_tweets` (`twitter.json`, 100 docs) | `8.79 GB/s` (`tok`) | **`9.18 GB/s`** (`tok`) | `9.07 GB/s` (`od`) | `0.97x` / **`1.01x`** |
+| JSON Pointer (`twitter` / `citm`) | **`12.17`** (`lazy`) / `15.32 GB/s` (`tok`) | **`13.18`** (`lazy`) / **`15.65 GB/s`** (`tok`) | `9.32` / `15.54` (`od`) | **`1.31x`**/`0.99x` (`&[u8]`), **`1.41x`**/**`1.01x`** (`&str`) |
+| `canada_coords` (`canada.json`, `for_each_f64_pair`) | **`1.81 GB/s`** (`pair`) | **`1.80 GB/s`** (`pair`) | `1.57 GB/s` (`od`) | **`1.15x`** / **`1.15x`** (generic: `1.53` / `1.51 GB/s`) |
 
-> **Fused Keiser-Lemire UTF-8 validation changes the picture:** `v0.6.0` fuses `AVX-512BW` / `AVX2` / `NEON` Keiser-Lemire UTF-8 validation directly into Stage 1, so the UTF-8-validated `&[u8]` entry points now lead `simdjson` AVX-512 on Stage 1 (`14.27` / `15.46` vs `13.25 GB/s`), DOM parsing (`2.97` / `3.05` vs `2.66` padded), and Serialize (`3.28` vs `1.74 GB/s`, winning `13/14` corpora). `simdjson::minify()` skips UTF-8 validation entirely: `min_str` (`29.07 GB/s` = `1.10x`) is the apples-to-apples comparison, while `min_u8` (`26.09 GB/s`) performs minification *and* full RFC 3629 UTF-8 validation in a single pass. On-demand queries split by shape: JSON Pointer `twitter` wins via `LazyOndemand` (`1.41x` `&[u8]` / `1.52x` `&str`), `citm` is level (`0.97x` / `1.00x` via `Lazy`, `1.01x` / `1.03x` via `tok`), and `canada_coords` wins `1.14x` / `1.15x` via `for_each_f64_pair`; `simdjson` remains faster on `top_tweet`, `find_tweet`, `partial_tweets`, and `distinct_user_id` (`&[u8]`). Multi-core NDJSON leads on `amazon_cellphones_100x` (`1.19x` `1T` / `1.46x` `10T`) and `ndjson_400k` selective agg (`agg_tok_mt_u8`: `17.53` vs `17.21 GB/s` = `1.02x`).
+> **Fused Keiser-Lemire UTF-8 validation + Stage-2 token wins:** `tanukijson` fuses `AVX-512BW` / `AVX2` / `NEON` Keiser-Lemire UTF-8 validation directly into Stage 1, leading `simdjson` AVX-512 on Stage 1 (`14.25` `&[u8]` / `14.75` `&str` vs `13.51 GB/s` = `1.05x` / `1.09x`), DOM parsing (`2.79` / `2.81` vs `2.65` padded = `1.05x` / `1.06x`; `1.25x` / `1.26x` unpadded), and Compact Serialize (`3.30` vs `1.93 GB/s` = `1.71x`). On `Q4` on-demand queries, `tanukijson` wins `find_tweet` (`15.21` vs `13.88 GB/s` `&str`), `top_tweet` (`9.56` vs `9.53 GB/s` `&str`), `partial_tweets` (`9.18` vs `9.07 GB/s` `&str`), JSON Pointer `twitter` (`12.17` / `13.18` vs `9.32 GB/s` = `1.31x` / `1.41x`) & `citm` (`15.65` vs `15.54 GB/s`), and `canada_coords` (`1.81` / `1.80` vs `1.57 GB/s` = `1.15x`).
 
 ### Multi-Document NDJSON Parser vs Parser (`&[u8]` UTF-8 validated, persistent `10T` pool)
 
-| Workload | `tanukijson` `1T` / `10T` | `simdjson` `1T` / `10T` | Ratio (`10T`) |
+| Workload | `tanukijson` `1T` / `10T` | `simdjson` `1T` / `10T` | Ratio (`1T` / `10T`) |
 | :--- | ---: | ---: | ---: |
-| `amazon_cellphones_100x` (`27.77 MB`, `HashMap` merge) | **`4.75`** / **`28.44 GB/s`** | `3.99` / `19.46 GB/s` | **`1.19x`** (`1T`) / **`1.46x`** (`10T`; `lazy`: `3.51` / `20.84 GB/s`) |
-| `ndjson_400k` full `SUM` (`39.15 MB`) | `3.55` / `16.00 GB/s` | `4.25` / `18.16 GB/s` | `0.84x` (`1T`) / `0.88x` (`10T`; `Venturi T1`: `2.48` / `11.34 GB/s`) |
-| `ndjson_400k` selective `0.5%` (full parse) | `3.25` / `14.72 GB/s` | `3.85` / `17.07 GB/s` | `0.84x` (`1T`) / `0.86x` (`10T`) |
-| `ndjson_400k` selective agg (`0.5%` & `>5000`, full parse) | `3.84` / **`17.53 GB/s`** | `4.03` / `17.21 GB/s` | `0.95x` (`1T`) / **`1.02x`** (`10T`) |
-| `ndjson_400k` hybrid `status=="ok" && msg.contains("nvme0")` | `2.65` / `12.22 GB/s` | `3.39` / `14.68 GB/s` | `0.78x` (`1T`) / `0.83x` (`10T`) |
+| `amazon_cellphones_100x` (`27.77 MB`, `HashMap` merge) | **`5.32`** / **`28.50 GB/s`** | `3.82` / `20.24 GB/s` | **`1.39x`** / **`1.41x`** (`tok_1t_str`: **`5.47 GB/s`**) |
+| `ndjson_400k` full `SUM` (`39.15 MB`) | `3.94` / **`22.95 GB/s`** | `4.38` / `17.75 GB/s` | `0.90x` / **`1.29x`** (`Venturi T1`: `2.28` / `15.50 GB/s`) |
+| `ndjson_400k` selective `0.5%` (full parse) | `3.52` / **`20.42 GB/s`** | `3.89` / `16.45 GB/s` | `0.90x` / **`1.24x`** |
+| `ndjson_400k` selective agg (`0.5%` & `>5000`, full parse) | **`4.38`** / **`22.65 GB/s`** | `4.06` / `18.01 GB/s` | **`1.08x`** / **`1.26x`** |
+| `ndjson_400k` hybrid `status=="ok" && msg.contains("nvme0")` (full parse parity) | `3.28` / **`17.08 GB/s`** | `3.35` / `15.13 GB/s` | `0.98x` / **`1.13x`** |
 
-### Optional Accelerators on `ndjson_400k` (Tesla, Venturi Tier 2, Tesla-Venturi Hybrid)
+### Built-In Zero-Dep Typed Codec (`tanukijson::codec` + `derive_json!`, `codec_bench`)
 
-> Different workload classes from raw full-JSON parsing: **Tesla** prefilters bytes or queries `.tvj` packs; **Venturi Tier 2** queries a pre-ingested columnar store (`ingest`: **`11.47 ms`**, `3.41 GB/s`).
+| Workload (`codec_bench`, zero external crates) | Latency / Time | Throughput | Notes |
+| :--- | ---: | ---: | :--- |
+| Single `Order<'a>` (`165 B`, 8 fields) `from_slice` | **`90.3 ns/doc`** | **`1.83 GB/s`** | Fused Stage-1 UTF-8 + 1-inst key match + zero-copy `&'a str` |
+| Single `Order<'a>` (`165 B`, 8 fields) `to_vec_into` | **`37.2 ns/doc`** | **`4.44 GB/s`** | Compile-time pre-quoted `{"field":` stores + whole-pass AVX-512 |
+| Typed NDJSON `for_each_ndjson` (`200k` rows, `28.62 MiB`, `1T`) | **`12.66 ms`** | **`2.37 GB/s`** (`15.8 M rows/s`) | Zero-alloc streaming over 64 KiB Stage-1 windows |
+| Typed NDJSON `decode_ndjson` / `decode_ndjson_par` (`1T` / `10T`) | `15.71` / **`4.86 ms`** | `1.91` / **`6.18 GB/s`** (**`41.2 M rows/s`**) | Zero-copy `Vec<Order<'_>>` across `WorkerPool` |
+| Typed NDJSON `encode_ndjson_into` / `encode_ndjson_par` (`1T` / `10T`) | `6.51` / **`4.52 ms`** | `4.61` / **`6.64 GB/s`** (**`44.3 M rows/s`**) | Single upfront reservation + whole-pass AVX-512 |
+| GeoJSON Ring (`Vec<[f64; 2]>`, `100k` pairs) `from_slice` / `to_vec_into` | **`2.04`** / **`2.27 ms`** | **`1.27`** / **`1.14 GB/s`** | `for_each_f64_pair` + 2-way pipelined `write_f64_pair_ptr` |
+
+### Optional Accelerators on `ndjson_400k` (Tesla, Venturi Tier 2, Tesla-Venturi Hybrid, `AdaptiveQuery`)
+
+> Different workload classes from raw full-JSON parsing: **Tesla** prefilters bytes or queries `.tvj` packs; **Venturi Tier 2** queries a pre-ingested columnar store (`ingest`: **`10.80 ms`**, **`3.62 GB/s`**); **`AdaptiveQuery`** runs Rule 0 JSONC check + 64-line L1 pilot selectivity routing.
 
 | Engine / Mode | Workload | Throughput / Latency | Notes |
 | :--- | :--- | ---: | :--- |
-| Tesla Streaming (`JsonMask` + `LazyOndemand`) | Selective `0.5%` / Agg / Hybrid | **`16.13`** (`1T`) / **`62.27`** (`10T`), **`71.30`**, **`68.12 GB/s`** | Zero build cost (`nib_1t`: **`37.56 GB/s`**; `sel_fast_mt` `63.68`, `agg_fast_mt` `63.05`) |
-| Tesla `.tvj` PackStore (`Clustered-64K`) | Selective `0.5%` (`JsonSig512`) | **`174.72 GB/s`** (`0.51%` read) | One-time build: `60.81 ms` (`Block-64K`: build `36.01 ms`, query `15.14 GB/s`, `99.99%` read) |
-| Venturi Tier 2 (`VenturiStore`) | Selective `0.5%` / Agg | **`2,421.70`** / **`1,963.33 GB/s`** | Pre-ingested (`ingest`: **`11.47 ms`** / `3.41 GB/s`) |
-| **Tesla-Venturi Hybrid** (`DictStr` + `JsonSig512`) | `status=="ok" && msg.contains("nvme0")` | **`1,786.17 GB/s`** (`0.34%` read) | Zero-copy `RawContains -> DictStr` lowering; `open_lazy` `26.00 ms` first / `3.78 GB/s` warm |
+| Tesla Streaming (`JsonMask` + `LazyOndemand`) | Selective `0.5%` / Agg / Hybrid | **`11.02`** / **`72.52`**, **`11.32`** / **`68.10`**, **`16.24`** / **`66.28 GB/s`** (`1T` / `10T`) | Zero build cost (`nib_1t`: **`37.86 GB/s`**; `sel_fast_mt` `61.41`, `agg_fast_mt` `64.86`) |
+| Tesla `.tvj` PackStore (`Clustered-64K`) | Selective `0.5%` (`JsonSig512`) | **`176.81 GB/s`** (`0.51%` read) | One-time build: `61.49 ms` (`Block-64K`: build `40.59 ms`, query `10.76 GB/s`, `99.99%` read) |
+| Venturi Tier 2 (`VenturiStore`) | Selective `0.5%` / Agg | **`2,612.43`** / **`1,793.46 GB/s`** | Pre-ingested (`ingest`: **`10.80 ms`** / **`3.62 GB/s`**) |
+| **Tesla-Venturi Hybrid** (`DictStr` + `JsonSig512`) | `status=="ok" && msg.contains("nvme0")` | **`1,500.21 GB/s`** (`0.34%` read) | Zero-copy `RawContains -> DictStr` lowering; `open_lazy` `29.05 ms` first / `3.54 GB/s` warm |
+| **`AdaptiveQuery`** (`Rule 0` + 64-line L1 pilot) | Dense / Sparse `0.5%` / Hybrid (`1T` / `10T`) | **`1.43`** / **`10.80`**, **`8.14`** / **`60.51`**, **`7.99`** / **`53.92 GB/s`** | Auto-selects `VenturiLaminar` on dense (`398k` rows) and `TeslaDiode` on sparse / hybrid |
 
-### Optional Zero-DOM Graph Engine (`graph-simd` / `bpath-simd`, auto-detected `AVX-512`)
+### Default Zero-DOM Graph Engine (`graph-simd` / `bpath-simd v0.2.0`, auto-detected `AVX-512`)
 
-| Workload (`graph_bench`, `bpath-simd`, `kernel: avx512`) | Latency / Throughput | Notes |
+| Workload (`graph_bench`, `bpath-simd v0.2.0`, `kernel: avx512`) | Latency / Throughput | Notes |
 | :--- | ---: | :--- |
-| Zero-DOM Venturi -> `CsrGraph` (`50,176` nodes, `199,808` CSR arcs) | **`6.77 ms`** (`402.16 MB/s`) | Parallel Venturi projection, zero DOM |
-| `k_nearest (k=500)` / `driving_distance (budget=800, 983 nodes)` | **`0.011 ms`** / **`0.020 ms`** | Generation-stamped sparse TLS `Workspace` |
-| `shortest_path` (corner-to-corner) / `voronoi` (`64` seeds, full 50k graph) | **`1.885 ms`** / **`1.953 ms`** | Auto-selected exact integer `dial2` executor |
-| `od_cost_matrix_par` (`64x64 = 4,096` pairs, `budget=4000`) | **`9.45 ms`** | Lock-free multi-core `WorkerPool` fan-out |
-| GeoJSON `FeatureCollection` (`10k` nodes, `39.6k` arcs, `HaversineMetersInt`) | **`5.32 ms`** ingest / **`0.278 ms`** route | `TokenOndemand::for_each_f64_pair`, 199-hop path |
-| `PackBuilder::add_ndjson_auto_clustered` (`40k` docs, zero `route_key`) | **`0.043 ms`** query (**`3.33x`** vs unclustered `0.143 ms`) | Build `23.30 ms`; prunes **`71/82`** blocks (`-81.5%` I/O) via `bpath::voronoi` |
+| Zero-DOM Venturi -> `CsrGraph` (`50,176` nodes, `199,808` CSR arcs) | **`4.70 ms`** (**`579.04 MB/s`**) | Parallel Venturi projection, zero DOM |
+| `shortest_path` / `shortest_path_bidirectional` (corner-to-corner) | **`1.266 ms`** / **`1.411 ms`** | Auto-selected exact integer `dial2` / `BiCsrGraph` |
+| **`Landmarks(16)` `ALT` / `Bi-ALT`** (`0 -> 50,175`) | **`0.070 ms`** / **`0.035 ms`** | **`36.2x` faster** than Dijkstra (one-time build `80.63 ms`) |
+| **`CompactGraph`** (`f32` 8 B/arc, **`1.72 MiB` vs `3.24 MiB` CSR**) | **`1.093 ms`** `sssp` / **`2.967 ms`** `sp` | **`-46.9%` graph RAM** via 8 B/arc `f32` CSR |
+| Turn Penalties (`TurnTable`) / Time-Dependent (`PiecewiseLinearProfile`) | **`12.505 ms`** / **`5.242 ms`** | Edge-expanded turns (`cost=12758`) & FIFO piece-wise linear |
+| `k_nearest (k=500)` / `driving_distance (budget=800, 983 nodes)` | **`0.010 ms`** / **`0.025 ms`** | Generation-stamped sparse TLS `Workspace` |
+| `voronoi` / `voronoi_into` (`64` seeds, full 50k graph) | **`1.491 ms`** / **`1.738 ms`** | SoA `Dial2` AVX-512 multi-source partitioning |
+| `od_cost_matrix_par` (`64x64 = 4,096` pairs, `budget=4000`) | **`9.01 ms`** | Lock-free multi-core `WorkerPool` fan-out (`1536` reachable) |
+| GeoJSON `FeatureCollection` (`10k` nodes, `39.6k` arcs, `HaversineMetersInt`) | **`2.54 ms`** ingest / **`0.185 ms`** route | `geo_astar` `0.775 ms` (`21,087 m`, `199`-hop path) |
+| `PackBuilder::add_ndjson_auto_clustered` (`40k` docs, zero `route_key`) | **`0.056 ms`** query (**`2.86x`** vs unclustered `0.160 ms`) | Build `17.88 ms`; prunes **`54/77`** blocks (`-61.4%` I/O) via `bpath-simd` Voronoi |
 
 ## Reproduce Benchmarks Locally
 
@@ -99,24 +116,21 @@ Run the self-contained harness against upstream `simdjson` and `simdjson-data` o
 .\scripts\bench-vs-simdjson-windows.ps1
 ```
 
-See [Benchmarks & Comparisons](docs/benchmarks.md) for the full 14-corpus breakdown, `json_bench`, `tesla_bench`, `venturi_bench`, `graph_bench`, and methodology.
+See [Benchmarks & Comparisons](docs/benchmarks.md) for the full 14-corpus breakdown, `codec_bench`, `json_bench`, `tesla_bench`, `venturi_bench`, `graph_bench`, and methodology.
 
 ## Install
 
-Zero runtime dependencies enabled by default:
+100% zero third-party dependencies across **all** feature combinations (`tanukijson`, `bpath`, and `bpath-simd` are all first-party Apache-2.0 crates with zero external dependencies):
 
 ```toml
-# Default (std, tape, ondemand, minify, dom, query, tesla, venturi)
-tanukijson = "0.6.0"
+# Default (std, dom, query, tesla, venturi, graph-simd -> bpath-simd v0.2.1 + built-in codec)
+tanukijson = "0.7.0"
 
-# Minimal no_std + alloc core (tape, ondemand, minify, writer, jsonc)
-tanukijson = { version = "0.6.0", default-features = false }
+# Minimal 0-crate #![no_std] + alloc core (tape, ondemand, minify, writer, jsonc, codec + derive_json!)
+tanukijson = { version = "0.7.0", default-features = false }
 
-# Optional zero-copy serde bridge (also no_std + alloc compatible)
-tanukijson = { version = "0.6.0", default-features = false, features = ["serde"] }
-
-# Optional zero-DOM graph engine powered by bpath-simd (runtime SIMD auto-detection) or portable bpath (`graph`)
-tanukijson = { version = "0.6.0", features = ["graph-simd"] }
+# Portable AVX2-free graph engine (bpath v0.2.1 instead of bpath-simd v0.2.1)
+tanukijson = { version = "0.7.0", default-features = false, features = ["graph"] }
 ```
 
 ## Quick Start
@@ -155,6 +169,19 @@ let jsonc = r#"{ "id": 42, // note
 let plain = strip_jsonc(jsonc).unwrap();
 assert_eq!(parse_tape(&plain).unwrap().at_pointer("/name").unwrap().as_str(), Some("ada"));
 assert!(set_jsonc_field(jsonc, "id", "43").unwrap().contains("// note"));
+
+// 6. Zero-dependency typed structs (zero-copy &str + 0 proc-macros)
+use tanukijson::codec::{from_slice, to_string};
+use tanukijson::derive_json;
+derive_json! {
+    #[derive(Debug, PartialEq)]
+    pub struct User<'a> {
+        pub id: u64,
+        pub name: &'a str,
+    }
+}
+let u: User<'_> = from_slice(br#"{"id":42,"name":"ada"}"#).unwrap();
+assert_eq!(to_string(&u).unwrap(), r#"{"id":42,"name":"ada"}"#);
 ```
 
 ## Documentation
@@ -162,8 +189,8 @@ assert!(set_jsonc_field(jsonc, "id", "43").unwrap().contains("// note"));
 - [Architecture & Modules](docs/architecture.md) — Stage 1/Stage 2 layout, feature matrix, and local check commands
 - [Tesla Valve Guide](docs/tesla-valve.md) — Diodic NDJSON masks, `.tvj` pack indexing, and when to use each layer
 - [Venturi Architecture Guide](docs/venturi.md) — Vertical SoA projection, shredded `.tvs` stripes, Zone Maps, and Lazy Cracking
-- [Benchmarks & Comparisons](docs/benchmarks.md) — Apples-to-apples `simdjson` comparison, `json_bench`, `tesla_bench`, `venturi_bench`, and methodology
-- [Changelog](CHANGELOG.md) — Release history through `0.6.0`
+- [Benchmarks & Comparisons](docs/benchmarks.md) — Apples-to-apples `simdjson` comparison, `codec_bench`, `json_bench`, `tesla_bench`, `venturi_bench`, `graph_bench`, and methodology
+- [Changelog](CHANGELOG.md) — Release history through `0.7.0`
 - [API Reference](https://docs.rs/tanukijson) — Complete crate docs on `docs.rs`
 
 ## License

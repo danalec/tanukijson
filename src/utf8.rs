@@ -167,9 +167,24 @@ pub(crate) mod x512 {
             }
         }
 
-        #[inline(always)]
-        pub(crate) fn feed_ascii(&mut self) {
+        #[target_feature(enable = "avx512f,avx512bw")]
+        #[inline]
+        pub(crate) unsafe fn feed_ascii(&mut self) {
             self.err_inc |= self.prev_inc_mask;
+            self.prev_inc_mask = 0;
+            self.prev = _mm512_setzero_si512();
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw")]
+        #[inline]
+        pub(crate) unsafe fn feed_pair(&mut self, v0: __m512i, v1: __m512i) -> bool {
+            if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
+                unsafe { self.feed_ascii() };
+                false
+            } else {
+                unsafe { self.check_pair(v0, v1) };
+                true
+            }
         }
 
         #[target_feature(enable = "avx512f,avx512bw")]
@@ -255,11 +270,7 @@ pub(crate) mod x512 {
             while at + 128 <= len {
                 let v0 = _mm512_loadu_si512(ptr.add(at) as _);
                 let v1 = _mm512_loadu_si512(ptr.add(at + 64) as _);
-                if _mm512_movepi8_mask(_mm512_or_si512(v0, v1)) == 0 {
-                    ck.feed_ascii();
-                } else {
-                    ck.check_pair(v0, v1);
-                }
+                let _ = ck.feed_pair(v0, v1);
                 at += 128;
             }
             if at + 64 <= len {
@@ -324,6 +335,24 @@ pub(crate) mod x2 {
         #[inline]
         pub(crate) unsafe fn feed_ascii(&mut self) {
             self.err = _mm256_or_si256(self.err, self.prev_incomplete);
+            let z = _mm256_setzero_si256();
+            self.prev = z;
+            self.prev_incomplete = z;
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        pub(crate) unsafe fn feed_pair(&mut self, v0: __m256i, v1: __m256i) -> bool {
+            if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
+                unsafe { self.feed_ascii() };
+                false
+            } else {
+                unsafe {
+                    self.check_block(v0);
+                    self.check_block(v1);
+                }
+                true
+            }
         }
 
         #[target_feature(enable = "avx2")]
@@ -376,12 +405,7 @@ pub(crate) mod x2 {
             while at + 64 <= len {
                 let v0 = _mm256_loadu_si256(ptr.add(at) as _);
                 let v1 = _mm256_loadu_si256(ptr.add(at + 32) as _);
-                if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
-                    ck.feed_ascii();
-                } else {
-                    ck.check_block(v0);
-                    ck.check_block(v1);
-                }
+                let _ = ck.feed_pair(v0, v1);
                 at += 64;
             }
             if at + 32 <= len {
@@ -631,6 +655,18 @@ mod tests {
             reg.push(0x80);
             reg.extend_from_slice(b"tail");
             check_both(&reg);
+        }
+
+        // Valid 3-byte UTF-8 at bytes 29..32 (AVX2) and 61..64 (AVX-512), followed by pure ASCII
+        // gap (32B / 64B), followed by an invalid lone continuation `0x80` (`prev` must reset cleanly!).
+        for gap_start in [29usize, 61usize] {
+            let gap_len = if gap_start == 29 { 32 } else { 64 };
+            let mut buf = alloc::vec![b' '; gap_start];
+            buf.extend_from_slice(&[0xE2, 0x82, 0xAC]); // "€" ending cleanly at 32 / 64
+            buf.extend(core::iter::repeat_n(b' ', gap_len));
+            buf.push(0x80);
+            buf.extend_from_slice(&[b' '; 63]);
+            check_both(&buf);
         }
 
         // Invalid overlong, surrogate, > U+10FFFF, lone continuation, extra continuation.

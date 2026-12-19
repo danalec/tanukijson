@@ -15,7 +15,10 @@ fn main() {
 fn main() {
     use std::fmt::Write as _;
     use std::time::Instant;
-    use tanukijson::graph::{GeoMetric, JsonGraph, backend_name, detected_kernel_name};
+    use tanukijson::graph::{
+        GeoMetric, JsonGraph, PiecewiseLinearProfile, TurnRule, TurnTable, backend_name,
+        detected_kernel_name,
+    };
     use tanukijson::tesla::{JsonMask, PackBuilder};
 
     println!(
@@ -54,7 +57,9 @@ fn main() {
     );
 
     let t0 = Instant::now();
-    let g = JsonGraph::from_ndjson_u32_edges(&ndjson, "/u", "/v", Some("/w"), false).unwrap();
+    let g =
+        JsonGraph::from_ndjson_u32_edges_bytes(ndjson.as_bytes(), "/u", "/v", Some("/w"), false)
+            .unwrap();
     let dt_ingest = t0.elapsed();
     println!(
         "    Zero-DOM Venturi -> CsrGraph: {:.2} ms ({:.2} MB/s) | {} CSR arcs",
@@ -79,6 +84,105 @@ fn main() {
         side * side - 1,
         t1.elapsed().as_secs_f64() * 1e3 / iters as f64,
         last_cost
+    );
+
+    // bpath v0.2.0: Bidirectional Dijkstra, Landmarks(16) + ALT + Bi-ALT, CompactGraph (f32 8B/arc)
+    let _ = g.bi_csr();
+    let t_bi = Instant::now();
+    for _ in 0..iters {
+        let (c, _) = g
+            .shortest_path_bidirectional(0, side * side - 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c, last_cost);
+    }
+    println!(
+        "    shortest_path_bidirectional (0 -> {}): {:.3} ms/query",
+        side * side - 1,
+        t_bi.elapsed().as_secs_f64() * 1e3 / iters as f64
+    );
+
+    let t_lm = Instant::now();
+    let landmarks = g.build_landmarks(16).unwrap();
+    let dt_lm = t_lm.elapsed();
+    let t_alt = Instant::now();
+    for _ in 0..iters {
+        let (c, _) = g
+            .shortest_path_alt(&landmarks, 0, side * side - 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c, last_cost);
+    }
+    let t_bialt = Instant::now();
+    for _ in 0..iters {
+        let (c, _) = g
+            .shortest_path_bidirectional_alt(&landmarks, 0, side * side - 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c, last_cost);
+    }
+    println!(
+        "    Landmarks(16) build: {:.2} ms | ALT: {:.3} ms/query | Bi-ALT: {:.3} ms/query",
+        dt_lm.as_secs_f64() * 1e3,
+        t_alt.elapsed().as_secs_f64() * 1e3 / iters as f64,
+        t_bialt.elapsed().as_secs_f64() * 1e3 / iters as f64,
+    );
+
+    let cg = g.compact_csr().unwrap();
+    let csr_bytes =
+        std::mem::size_of_val(g.csr().offsets()) + std::mem::size_of_val(g.csr().edges());
+    let t_csp = Instant::now();
+    for _ in 0..iters {
+        let (c, _) = g
+            .shortest_path_compact(0, side * side - 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c, last_cost as f32);
+    }
+    let mut cdist = vec![f32::INFINITY; g.num_nodes() as usize];
+    let t_csssp = Instant::now();
+    for _ in 0..iters {
+        let _ = g.sssp_compact_into(0, &mut cdist, None).unwrap();
+    }
+    println!(
+        "    CompactGraph (f32 8B/arc): {:.2} MiB vs {:.2} MiB CSR | sp: {:.3} ms | sssp: {:.3} ms",
+        cg.memory_bytes() as f64 / (1024.0 * 1024.0),
+        csr_bytes as f64 / (1024.0 * 1024.0),
+        t_csp.elapsed().as_secs_f64() * 1e3 / iters as f64,
+        t_csssp.elapsed().as_secs_f64() * 1e3 / iters as f64,
+    );
+
+    // Turn-restricted & FIFO time-dependent routing
+    let turns = TurnTable::new(
+        [
+            TurnRule::forbidden(0, 1, 2),
+            TurnRule::penalty(0, side, side + 1, 25.0),
+        ],
+        f64::INFINITY,
+    )
+    .unwrap();
+    let t_turn = Instant::now();
+    let (tcost, _) = g
+        .shortest_path_with_turns(&turns, 0, side * side - 1)
+        .unwrap()
+        .unwrap();
+    let dt_turn = t_turn.elapsed();
+    let rush = PiecewiseLinearProfile::new([(0.0, 1.0), (5000.0, 1.5)], Some(20_000.0)).unwrap();
+    let edges = g.csr().edges();
+    let t_td = Instant::now();
+    let (td_arr, _) = g
+        .shortest_path_time_dependent(0, side * side - 1, 100.0, |ei, t| {
+            edges[ei].w * rush.eval(t)
+        })
+        .unwrap()
+        .unwrap();
+    let dt_td = t_td.elapsed();
+    println!(
+        "    turns: {:.3} ms (cost = {:.0}) | time-dependent FIFO: {:.3} ms (arr = {:.1})",
+        dt_turn.as_secs_f64() * 1e3,
+        tcost,
+        dt_td.as_secs_f64() * 1e3,
+        td_arr
     );
 
     // Bounded driving distance (budget = 800)
@@ -115,6 +219,21 @@ fn main() {
     println!(
         "    voronoi (64 seeds, full 50k graph): {:.3} ms/query (executor: {vor_exec})",
         t4.elapsed().as_secs_f64() * 1e3 / iters as f64
+    );
+
+    let mut d_buf = vec![f64::INFINITY; g.num_nodes() as usize];
+    let mut root_buf = vec![0u32; g.num_nodes() as usize];
+    let t4b = Instant::now();
+    let mut vor_into_exec = "";
+    for _ in 0..iters {
+        let res = g
+            .voronoi_into(&seeds, None, &mut d_buf, &mut root_buf)
+            .unwrap();
+        vor_into_exec = res.executor_used.as_str();
+    }
+    println!(
+        "    voronoi_into (64 seeds, zero-alloc SoA): {:.3} ms/query (executor: {vor_into_exec})",
+        t4b.elapsed().as_secs_f64() * 1e3 / iters as f64
     );
 
     // Parallel 64x64 OD matrix
@@ -164,21 +283,33 @@ fn main() {
     }
     geo.push_str("]}");
     let tg0 = Instant::now();
-    let gg =
-        JsonGraph::from_geojson_linestrings(&geo, GeoMetric::HaversineMetersInt, false).unwrap();
+    let gg = JsonGraph::from_geojson_linestrings_bytes(
+        geo.as_bytes(),
+        GeoMetric::HaversineMetersInt,
+        false,
+    )
+    .unwrap();
     let dt_geo = tg0.elapsed();
     let tg1 = Instant::now();
     let (gdist, gpath) = gg.shortest_path(0, gg.num_nodes() - 1).unwrap().unwrap();
     let dt_gq = tg1.elapsed();
+    let tg2 = Instant::now();
+    let (gdist_a, gpath_a) = gg
+        .shortest_path_geo_astar(0, gg.num_nodes() - 1)
+        .unwrap()
+        .unwrap();
+    let dt_ga = tg2.elapsed();
+    assert_eq!(gdist_a, gdist);
     println!(
-        "\n[2] GeoJSON FeatureCollection ({:.2} MiB): {} nodes, {} arcs | ingest {:.2} ms | route {:.3} ms ({:.0} m, {} hops)",
+        "\n[2] GeoJSON FeatureCollection ({:.2} MiB): {} nodes, {} arcs | ingest {:.2} ms | route {:.3} ms | geo_astar {:.3} ms ({:.0} m, {} hops)",
         geo.len() as f64 / (1024.0 * 1024.0),
         gg.num_nodes(),
         gg.num_edges(),
         dt_geo.as_secs_f64() * 1e3,
         dt_gq.as_secs_f64() * 1e3,
+        dt_ga.as_secs_f64() * 1e3,
         gdist,
-        gpath.len()
+        gpath_a.len().min(gpath.len())
     );
 
     // 3. PackBuilder::add_ndjson_auto_clustered vs unclustered (40k docs, 1/200 rare pattern)

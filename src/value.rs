@@ -161,17 +161,33 @@ impl Arena {
         let (ks, vs) = self.object_entries(obj_idx);
         ks.iter().zip(vs.iter()).map(|(&k, &v)| (k as usize, v))
     }
-    #[inline]
-    pub(crate) fn intern_str_seeded(&mut self, s: &str, seeds: (u64, u64)) -> (usize, bool) {
-        self.intern_cow_seeded(Cow::Borrowed(s), seeds)
+    #[inline(always)]
+    pub(crate) fn intern_str_seeded_mode<const AES: bool>(
+        &mut self,
+        s: &str,
+        seeds: (u64, u64),
+    ) -> (usize, bool) {
+        self.intern_cow_seeded_mode::<AES>(Cow::Borrowed(s), seeds)
     }
     #[inline]
     fn intern_cow(&mut self, s: Cow<'_, str>) -> usize {
-        self.intern_cow_seeded(s, super::intern::process_seeds()).0
+        let seeds = super::intern::process_seeds();
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        if s.len() > 16 && crate::detect::aes() {
+            return self.intern_cow_seeded_mode::<true>(s, seeds).0;
+        }
+        self.intern_cow_seeded_mode::<false>(s, seeds).0
     }
-    #[inline]
-    fn intern_cow_seeded(&mut self, s: Cow<'_, str>, seeds: (u64, u64)) -> (usize, bool) {
-        let hash = super::intern::hash_bytes_seeded(s.as_bytes(), seeds);
+    #[inline(always)]
+    fn intern_cow_seeded_mode<const AES: bool>(
+        &mut self,
+        s: Cow<'_, str>,
+        seeds: (u64, u64),
+    ) -> (usize, bool) {
+        let hash = super::intern::hash_bytes_seeded_mode::<AES>(s.as_bytes(), seeds);
         let next_idx = self.strings.len();
         let strings = &self.strings;
         let (index, existed) = self
@@ -179,7 +195,7 @@ impl Arena {
             .intern_with(hash, s.as_bytes(), next_idx, |i| strings[i].as_bytes());
         if !existed {
             self.approx_bytes += s.len() + 2;
-            self.strings.push(s.into_owned());
+            crate::bpath_prim::fast_push(&mut self.strings, s.into_owned());
         }
         (index, existed)
     }
@@ -205,7 +221,7 @@ impl Arena {
         }
         self.approx_bytes += count * 16 + 8;
         let idx = self.array_ranges.len();
-        self.array_ranges.push((start as u32, count as u32));
+        crate::bpath_prim::fast_push(&mut self.array_ranges, (start as u32, count as u32));
         idx
     }
     /// Flush staged `(key_id, Value)` pairs from `&mut staging[base..]` into flat SoA storage
@@ -232,15 +248,27 @@ impl Arena {
         let entries = &staging[base..];
         let out_n = entries.len();
         self.approx_bytes += out_n * 20;
-        self.obj_keys.reserve(out_n);
-        self.obj_vals.reserve(out_n);
-        for &(k, v) in entries {
-            self.obj_keys.push(k);
-            self.obj_vals.push(v);
+        if self.obj_keys.capacity() - start < out_n {
+            crate::bpath_prim::vec_reserve_cold(&mut self.obj_keys, out_n);
+        }
+        if self.obj_vals.capacity() - start < out_n {
+            crate::bpath_prim::vec_reserve_cold(&mut self.obj_vals, out_n);
+        }
+        unsafe {
+            let mut kp = self.obj_keys.as_mut_ptr().add(start);
+            let mut vp = self.obj_vals.as_mut_ptr().add(start);
+            for &(k, v) in entries {
+                kp.write(k);
+                vp.write(v);
+                kp = kp.add(1);
+                vp = vp.add(1);
+            }
+            self.obj_keys.set_len(start + out_n);
+            self.obj_vals.set_len(start + out_n);
         }
         staging.truncate(base);
         let idx = self.obj_ranges.len();
-        self.obj_ranges.push((start as u32, out_n as u32));
+        crate::bpath_prim::fast_push(&mut self.obj_ranges, (start as u32, out_n as u32));
         idx
     }
     #[inline(always)]
@@ -356,11 +384,16 @@ pub fn escape_json_string(s: &str) -> String {
     if crate::serialize::find_next_escape(s.as_bytes()).is_none() {
         return String::from(s);
     }
-    let mut buf = alloc::vec::Vec::new();
-    let mut raw = crate::serialize::RawBuf::new(&mut buf, s.len() + 8);
-    unsafe { crate::serialize::write_quoted_mode::<false, 0>(&mut raw, s) };
-    raw.finish();
-    unsafe { String::from_utf8_unchecked(buf[1..buf.len() - 1].to_vec()) }
+    let mut buf = alloc::vec::Vec::with_capacity(s.len().saturating_add(16));
+    let mode = crate::serialize::select_escape_mode();
+    crate::serialize::push_quoted_vec::<false>(&mut buf, mode, s, false);
+    // Strip surrounding quotes in place without a second allocation.
+    let inner_len = buf.len().saturating_sub(2);
+    unsafe {
+        core::ptr::copy(buf.as_ptr().add(1), buf.as_mut_ptr(), inner_len);
+        buf.set_len(inner_len);
+        String::from_utf8_unchecked(buf)
+    }
 }
 /// Append `s` to `out` with JSON string escaping applied, allocating nothing.
 pub fn write_escaped<W: core::fmt::Write>(out: &mut W, s: &str) -> core::fmt::Result {

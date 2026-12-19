@@ -94,102 +94,237 @@ mod x86_jsonc {
     use super::*;
     use crate::x86_arch::*;
 
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn find_str_stop_avx2(bytes: &[u8]) -> Option<usize> {
-        unsafe {
-            let q = _mm256_set1_epi8(b'"' as i8);
-            let bs = _mm256_set1_epi8(b'\\' as i8);
-            let nl = _mm256_set1_epi8(b'\n' as i8);
-            let mut at = 0usize;
-            while at + 32 <= bytes.len() {
-                let v = _mm256_loadu_si256(bytes.as_ptr().add(at) as *const __m256i);
-                let m = _mm256_movemask_epi8(_mm256_or_si256(
-                    _mm256_cmpeq_epi8(v, q),
-                    _mm256_or_si256(_mm256_cmpeq_epi8(v, bs), _mm256_cmpeq_epi8(v, nl)),
-                )) as u32;
-                if m != 0 {
-                    return Some(at + m.trailing_zeros() as usize);
-                }
-                at += 32;
-            }
-            find_str_stop_swar(&bytes[at..]).map(|p| at + p)
-        }
-    }
+    /// Whole-pass AVX2 + BMI1/BMI2/LZCNT/POPCNT JSONC stripper with hoisted vector constants
+    /// and inlined 32-byte outer/string/comment scans (zero per-chunk `vzeroupper` transitions).
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn strip_jsonc_avx2(buf: &mut [u8]) -> Result<(), JsonParseError> {
+        let len = buf.len();
+        let mut i = 0usize;
+        let mut line: usize = 1;
+        let mut col: usize = 1;
 
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn find_crlf_avx2(bytes: &[u8]) -> Option<usize> {
-        unsafe {
-            let nl = _mm256_set1_epi8(b'\n' as i8);
-            let cr = _mm256_set1_epi8(b'\r' as i8);
-            let mut at = 0usize;
-            while at + 32 <= bytes.len() {
-                let v = _mm256_loadu_si256(bytes.as_ptr().add(at) as *const __m256i);
-                let m = _mm256_movemask_epi8(_mm256_or_si256(
-                    _mm256_cmpeq_epi8(v, nl),
-                    _mm256_cmpeq_epi8(v, cr),
-                )) as u32;
-                if m != 0 {
-                    return Some(at + m.trailing_zeros() as usize);
-                }
-                at += 32;
-            }
-            find_crlf_swar(&bytes[at..]).map(|p| at + p)
+        if len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+            buf[0] = b' ';
+            buf[1] = b' ';
+            buf[2] = b' ';
+            i = 3;
         }
-    }
 
-    /// Classify 32 bytes outside strings/comments: returns `(stop_mask, ws_mask)` where
-    /// `stop_mask` marks `'/' | '"' | '}' | ']' | ',' | '\n'` and `ws_mask` marks `' ' | '\t' | '\r'`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    pub(super) unsafe fn classify_outer_avx2(p: *const u8) -> (u32, u32) {
-        unsafe {
-            let v = _mm256_loadu_si256(p as *const __m256i);
-            let stop = _mm256_or_si256(
-                _mm256_or_si256(
-                    _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'/' as i8)),
-                    _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'"' as i8)),
-                ),
-                _mm256_or_si256(
+        let v_slash = _mm256_set1_epi8(b'/' as i8);
+        let v_quote = _mm256_set1_epi8(b'"' as i8);
+        let v_bslash = _mm256_set1_epi8(b'\\' as i8);
+        let v_rbrace = _mm256_set1_epi8(b'}' as i8);
+        let v_rbrack = _mm256_set1_epi8(b']' as i8);
+        let v_comma = _mm256_set1_epi8(b',' as i8);
+        let v_nl = _mm256_set1_epi8(b'\n' as i8);
+        let v_sp = _mm256_set1_epi8(b' ' as i8);
+        let v_tab = _mm256_set1_epi8(b'\t' as i8);
+        let v_cr = _mm256_set1_epi8(b'\r' as i8);
+
+        let mut prev_sig: Option<u8> = None;
+        let mut last_sig: Option<(usize, u8)> = None;
+
+        while i < len {
+            while i + 32 <= len {
+                // SAFETY: `i + 32 <= len`.
+                let v = unsafe { _mm256_loadu_si256(buf.as_ptr().add(i) as *const __m256i) };
+                let stop = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v, v_slash), _mm256_cmpeq_epi8(v, v_quote)),
                     _mm256_or_si256(
-                        _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'}' as i8)),
-                        _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b']' as i8)),
+                        _mm256_or_si256(
+                            _mm256_cmpeq_epi8(v, v_rbrace),
+                            _mm256_cmpeq_epi8(v, v_rbrack),
+                        ),
+                        _mm256_or_si256(
+                            _mm256_cmpeq_epi8(v, v_comma),
+                            _mm256_cmpeq_epi8(v, v_nl),
+                        ),
                     ),
-                    _mm256_or_si256(
-                        _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b',' as i8)),
-                        _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\n' as i8)),
-                    ),
-                ),
-            );
-            let ws = _mm256_or_si256(
-                _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b' ' as i8)),
-                _mm256_or_si256(
-                    _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\t' as i8)),
-                    _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\r' as i8)),
-                ),
-            );
-            (
-                _mm256_movemask_epi8(stop) as u32,
-                _mm256_movemask_epi8(ws) as u32,
-            )
+                );
+                let ws = _mm256_or_si256(
+                    _mm256_cmpeq_epi8(v, v_sp),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v, v_tab), _mm256_cmpeq_epi8(v, v_cr)),
+                );
+                let stop_mask = _mm256_movemask_epi8(stop) as u32;
+                let ws_mask = _mm256_movemask_epi8(ws) as u32;
+                if stop_mask == 0 {
+                    advance_clean_mask32(buf, i, 32, ws_mask, &mut prev_sig, &mut last_sig);
+                    i += 32;
+                    col += 32;
+                    continue;
+                }
+                let first_stop = stop_mask.trailing_zeros() as usize;
+                if first_stop > 0 {
+                    advance_clean_mask32(buf, i, first_stop, ws_mask, &mut prev_sig, &mut last_sig);
+                    i += first_stop;
+                    col += first_stop;
+                }
+                break;
+            }
+            if i >= len {
+                break;
+            }
+
+            let b = buf[i];
+            match b {
+                b' ' | b'\t' | b'\r' => {
+                    i += 1;
+                    col += 1;
+                }
+                b'\n' => {
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                }
+                b'"' => {
+                    let start = i;
+                    i += 1;
+                    col += 1;
+                    while i < len {
+                        let mut found = None;
+                        let mut at = i;
+                        while at + 32 <= len {
+                            // SAFETY: `at + 32 <= len`.
+                            let v = unsafe {
+                                _mm256_loadu_si256(buf.as_ptr().add(at) as *const __m256i)
+                            };
+                            let m = _mm256_movemask_epi8(_mm256_or_si256(
+                                _mm256_cmpeq_epi8(v, v_quote),
+                                _mm256_or_si256(
+                                    _mm256_cmpeq_epi8(v, v_bslash),
+                                    _mm256_cmpeq_epi8(v, v_nl),
+                                ),
+                            )) as u32;
+                            if m != 0 {
+                                found = Some(at + m.trailing_zeros() as usize);
+                                break;
+                            }
+                            at += 32;
+                        }
+                        let stop_pos = match found {
+                            Some(p) => Some(p),
+                            None => find_str_stop_swar(&buf[at..]).map(|p| at + p),
+                        };
+                        if let Some(pos) = stop_pos {
+                            col += pos - i;
+                            i = pos;
+                            let sb = buf[i];
+                            if sb == b'\\' {
+                                i += 1;
+                                col += 1;
+                                if i < len {
+                                    if buf[i] == b'\n' {
+                                        line += 1;
+                                        col = 1;
+                                    } else {
+                                        col += 1;
+                                    }
+                                    i += 1;
+                                }
+                            } else if sb == b'"' {
+                                i += 1;
+                                col += 1;
+                                break;
+                            } else {
+                                i += 1;
+                                line += 1;
+                                col = 1;
+                            }
+                        } else {
+                            col += len - i;
+                            i = len;
+                            break;
+                        }
+                    }
+                    prev_sig = last_sig.map(|(_, ch)| ch);
+                    last_sig = Some((start, b'"'));
+                }
+                b'/' if i + 1 < len && buf[i + 1] == b'/' => {
+                    let mut at = i + 2;
+                    let mut end_pos = None;
+                    while at + 32 <= len {
+                        // SAFETY: `at + 32 <= len`.
+                        let v = unsafe {
+                            _mm256_loadu_si256(buf.as_ptr().add(at) as *const __m256i)
+                        };
+                        let m = _mm256_movemask_epi8(_mm256_or_si256(
+                            _mm256_cmpeq_epi8(v, v_nl),
+                            _mm256_cmpeq_epi8(v, v_cr),
+                        )) as u32;
+                        if m != 0 {
+                            end_pos = Some(at + m.trailing_zeros() as usize);
+                            break;
+                        }
+                        at += 32;
+                    }
+                    let stop = match end_pos {
+                        Some(p) => p,
+                        None => find_crlf_swar(&buf[at..]).map_or(len, |p| at + p),
+                    };
+                    let span = stop - i;
+                    buf[i..stop].fill(b' ');
+                    i = stop;
+                    col += span;
+                }
+                b'/' if i + 1 < len && buf[i + 1] == b'*' => {
+                    let open_line = line;
+                    let open_col = col;
+                    buf[i] = b' ';
+                    buf[i + 1] = b' ';
+                    i += 2;
+                    col += 2;
+                    let mut closed = false;
+                    while i < len {
+                        if buf[i] == b'*' && i + 1 < len && buf[i + 1] == b'/' {
+                            buf[i] = b' ';
+                            buf[i + 1] = b' ';
+                            i += 2;
+                            col += 2;
+                            closed = true;
+                            break;
+                        }
+                        if buf[i] == b'\n' {
+                            line += 1;
+                            col = 1;
+                        } else {
+                            if buf[i] != b'\r' {
+                                buf[i] = b' ';
+                            }
+                            col += 1;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err(JsonParseError {
+                            message: String::from("unterminated block comment"),
+                            line: open_line,
+                            col: open_col,
+                        });
+                    }
+                }
+                b'}' | b']' => {
+                    if let Some((comma_idx, b',')) = last_sig
+                        && !matches!(prev_sig, None | Some(b'{' | b'[' | b',' | b':'))
+                    {
+                        buf[comma_idx] = b' ';
+                    }
+                    prev_sig = last_sig.map(|(_, ch)| ch);
+                    last_sig = Some((i, b));
+                    i += 1;
+                    col += 1;
+                }
+                _ => {
+                    prev_sig = last_sig.map(|(_, ch)| ch);
+                    last_sig = Some((i, b));
+                    i += 1;
+                    col += 1;
+                }
+            }
         }
+
+        Ok(())
     }
 }
-}
-
-#[inline(always)]
-fn find_str_stop(bytes: &[u8]) -> Option<usize> {
-    crate::dispatch_arch!(
-        avx2(bytes.len() >= 32) => unsafe { x86_jsonc::find_str_stop_avx2(bytes) },
-        scalar => find_str_stop_swar(bytes),
-    )
-}
-
-#[inline(always)]
-fn find_crlf(bytes: &[u8]) -> Option<usize> {
-    crate::dispatch_arch!(
-        avx2(bytes.len() >= 32) => unsafe { x86_jsonc::find_crlf_avx2(bytes) },
-        scalar => find_crlf_swar(bytes),
-    )
 }
 
 /// Update `(prev_sig, last_sig)` across `count` non-stop bytes `buf[base..base + count]`
@@ -235,6 +370,18 @@ fn advance_clean_mask32(
 /// Returns `Err(JsonParseError)` if a `/*` block comment is not closed before
 /// EOF, pointing to the 1-based line and column where the comment opened.
 pub fn strip_jsonc_in_place(buf: &mut [u8]) -> Result<(), JsonParseError> {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if buf.len() >= 32 && crate::detect::avx2() && crate::detect::bmi2_popcnt() {
+        // SAFETY: runtime CPUID verified AVX2 + BMI1 + BMI2 + LZCNT + POPCNT.
+        return unsafe { x86_jsonc::strip_jsonc_avx2(buf) };
+    }
+    strip_jsonc_scalar(buf)
+}
+
+fn strip_jsonc_scalar(buf: &mut [u8]) -> Result<(), JsonParseError> {
     let len = buf.len();
     let mut i = 0;
     let mut line: usize = 1;
@@ -247,37 +394,10 @@ pub fn strip_jsonc_in_place(buf: &mut [u8]) -> Result<(), JsonParseError> {
         i = 3;
     }
 
-    #[cfg(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse2"
-    ))]
-    let use_avx2 = crate::detect::avx2();
-
     let mut prev_sig: Option<u8> = None;
     let mut last_sig: Option<(usize, u8)> = None;
 
     while i < len {
-        #[cfg(all(
-            any(target_arch = "x86_64", target_arch = "x86"),
-            target_feature = "sse2"
-        ))]
-        if use_avx2 && i + 32 <= len {
-            let (stop_mask, ws_mask) =
-                unsafe { x86_jsonc::classify_outer_avx2(buf.as_ptr().add(i)) };
-            if stop_mask == 0 {
-                advance_clean_mask32(buf, i, 32, ws_mask, &mut prev_sig, &mut last_sig);
-                i += 32;
-                col += 32;
-                continue;
-            }
-            let first_stop = stop_mask.trailing_zeros() as usize;
-            if first_stop > 0 {
-                advance_clean_mask32(buf, i, first_stop, ws_mask, &mut prev_sig, &mut last_sig);
-                i += first_stop;
-                col += first_stop;
-            }
-        }
-
         let b = buf[i];
         match b {
             b' ' | b'\t' | b'\r' => {
@@ -294,7 +414,7 @@ pub fn strip_jsonc_in_place(buf: &mut [u8]) -> Result<(), JsonParseError> {
                 i += 1;
                 col += 1;
                 while i < len {
-                    if let Some(rel) = find_str_stop(&buf[i..]) {
+                    if let Some(rel) = find_str_stop_swar(&buf[i..]) {
                         i += rel;
                         col += rel;
                         let sb = buf[i];
@@ -330,7 +450,7 @@ pub fn strip_jsonc_in_place(buf: &mut [u8]) -> Result<(), JsonParseError> {
                 last_sig = Some((start, b'"'));
             }
             b'/' if i + 1 < len && buf[i + 1] == b'/' => {
-                let span = match find_crlf(&buf[i + 2..]) {
+                let span = match find_crlf_swar(&buf[i + 2..]) {
                     Some(rel) => 2 + rel,
                     None => len - i,
                 };
@@ -435,6 +555,154 @@ pub fn parse_tape_jsonc_in_place<'a>(buf: &'a mut [u8]) -> Result<crate::Tape<'a
         col: 1,
     })?;
     crate::parse_tape(s)
+}
+
+/// Source format detected by automatic JSON / JSONC routing (`parse_*_auto*`, `AdaptiveQuery`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoFormat {
+    /// Standard RFC 8259 JSON (zero normalization overhead).
+    #[default]
+    Json,
+    /// JSONC (UTF-8 BOM, `//` or `/* */` comments, or trailing commas) normalized automatically.
+    Jsonc,
+}
+
+/// Fast O(1) prefix check returning `true` when `bytes` begins with a UTF-8 BOM or a `/`
+/// comment after leading ASCII whitespace.
+#[inline(always)]
+pub fn has_leading_jsonc(bytes: &[u8]) -> bool {
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'/' => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Scan `bytes` outside JSON string literals for JSONC features (BOM, `//`, `/*`, or
+/// trailing commas `,}` / `,]`). Used on cold error paths before falling back to JSONC.
+pub fn is_jsonc_candidate(bytes: &[u8]) -> bool {
+    if has_leading_jsonc(bytes) {
+        return true;
+    }
+    let mut i = 0usize;
+    let mut last_sig = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                        return false;
+                    };
+                    i += rel;
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        _ => {
+                            i += 1;
+                            break;
+                        }
+                    }
+                }
+                last_sig = b'"';
+            }
+            b'/' if i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                return true;
+            }
+            b'}' | b']' if last_sig == b',' => return true,
+            _ => {
+                last_sig = b;
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Speculatively parse `buf` as RFC 8259 [`crate::Tape`] with zero overhead on plain JSON,
+/// automatically stripping JSONC in place and re-parsing when comments/BOM/trailing commas exist.
+pub fn parse_tape_auto_in_place<'a>(
+    buf: &'a mut [u8],
+    scratch: &mut crate::ParserScratch,
+    tape: &mut crate::Tape<'a>,
+) -> Result<AutoFormat, JsonParseError> {
+    if !has_leading_jsonc(buf) {
+        let ptr: *const [u8] = buf;
+        // SAFETY: if `parse_tape_bytes_into` returns `Ok(())`, we return immediately keeping `'a`;
+        // if it returns `Err`, we clear `tape` before mutating `buf` for JSONC normalization.
+        match unsafe { crate::parse_tape_bytes_into(&*ptr, scratch, tape) } {
+            Ok(()) => return Ok(AutoFormat::Json),
+            Err(e) => {
+                tape.clear();
+                if !is_jsonc_candidate(buf) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    strip_jsonc_in_place(buf)?;
+    crate::parse_tape_bytes_into(buf, scratch, tape)?;
+    Ok(AutoFormat::Jsonc)
+}
+
+/// Speculatively parse `bytes` into an owned [`crate::FlatArena`] with zero overhead on plain JSON,
+/// falling back to JSONC normalization when comments, UTF-8 BOM, or trailing commas are present.
+pub fn parse_flat_auto_bytes_into(
+    bytes: &[u8],
+    scratch: &mut crate::ParserScratch,
+    flat: &mut crate::FlatArena,
+) -> Result<AutoFormat, JsonParseError> {
+    if !has_leading_jsonc(bytes) {
+        match crate::parse_flat_bytes_into(bytes, scratch, flat) {
+            Ok(()) => return Ok(AutoFormat::Json),
+            Err(e) if !is_jsonc_candidate(bytes) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let _ = crate::utf8::validate_utf8_str(bytes)?;
+    let mut owned = bytes.to_vec();
+    strip_jsonc_in_place(&mut owned)?;
+    crate::parse_flat_bytes_into(&owned, scratch, flat)?;
+    Ok(AutoFormat::Jsonc)
+}
+
+/// Parse `src` as RFC 8259 JSON or JSONC into an owned [`crate::FlatArena`].
+pub fn parse_flat_auto(src: &str) -> Result<(crate::FlatArena, AutoFormat), JsonParseError> {
+    let mut flat = crate::FlatArena::new();
+    let fmt = crate::pool::with_tls_scratch(|scratch| {
+        parse_flat_auto_bytes_into(src.as_bytes(), scratch, &mut flat)
+    })?;
+    Ok((flat, fmt))
+}
+
+/// Parse `src` as RFC 8259 JSON or JSONC into an owned [`crate::Arena`], with zero overhead on plain JSON.
+#[cfg(feature = "dom")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dom")))]
+pub fn parse_auto(src: &str) -> Result<crate::Arena, JsonParseError> {
+    if has_leading_jsonc(src.as_bytes()) {
+        return parse_jsonc(src);
+    }
+    match crate::parse(src) {
+        Ok(arena) => Ok(arena),
+        Err(_e) if is_jsonc_candidate(src.as_bytes()) => parse_jsonc(src),
+        Err(e) => Err(e),
+    }
+}
+
+/// Validate UTF-8 and parse `bytes` as RFC 8259 JSON or JSONC into an owned [`crate::Arena`].
+#[cfg(feature = "dom")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dom")))]
+pub fn parse_auto_bytes(bytes: &[u8]) -> Result<crate::Arena, JsonParseError> {
+    let s = crate::utf8::validate_utf8_str(bytes)?;
+    parse_auto(s)
 }
 
 /// Strip JSONC from `src` and parse it into an owned [`crate::Arena`].
@@ -889,22 +1157,32 @@ fn write_merged_tape(
         return;
     }
 
-    // Deduplicate patch object entries (last occurrence wins per RFC 8259).
-    let mut patch_entries: Vec<(&str, TapeValue<'_, '_>)> = Vec::new();
+    // Deduplicate patch & target object entries on the stack for typical <= 16-key objects.
+    let mut patch_entries: crate::bpath_prim::SmallBuf<(&str, TapeValue<'_, '_>), 16> =
+        crate::bpath_prim::SmallBuf::new();
     for (pk, pv) in patch.object_iter() {
-        if let Some(slot) = patch_entries.iter_mut().find(|(ek, _)| *ek == pk) {
+        if let Some(slot) = patch_entries
+            .as_mut_slice()
+            .iter_mut()
+            .find(|(ek, _)| *ek == pk)
+        {
             slot.1 = pv;
         } else {
             patch_entries.push((pk, pv));
         }
     }
 
-    let mut target_entries: Vec<(&str, TapeValue<'_, '_>)> = Vec::new();
+    let mut target_entries: crate::bpath_prim::SmallBuf<(&str, TapeValue<'_, '_>), 16> =
+        crate::bpath_prim::SmallBuf::new();
     if let Some(t) = target
         && t.is_object()
     {
         for (tk, tv) in t.object_iter() {
-            if let Some(slot) = target_entries.iter_mut().find(|(ek, _)| *ek == tk) {
+            if let Some(slot) = target_entries
+                .as_mut_slice()
+                .iter_mut()
+                .find(|(ek, _)| *ek == tk)
+            {
                 slot.1 = tv;
             } else {
                 target_entries.push((tk, tv));
@@ -912,12 +1190,26 @@ fn write_merged_tape(
         }
     }
 
-    let mut consumed = alloc::vec![false; patch_entries.len()];
+    let p_len = patch_entries.len();
+    let mut consumed_bits: u64 = 0;
+    let mut consumed_vec: Vec<bool> = if p_len > 64 {
+        alloc::vec![false; p_len]
+    } else {
+        Vec::new()
+    };
     w.begin_object();
-    for (tk, tv) in target_entries {
-        if let Some(pos) = patch_entries.iter().position(|(pk, _)| *pk == tk) {
-            consumed[pos] = true;
-            let pv = patch_entries[pos].1;
+    for &(tk, tv) in target_entries.as_slice() {
+        if let Some(pos) = patch_entries
+            .as_slice()
+            .iter()
+            .position(|(pk, _)| *pk == tk)
+        {
+            if p_len <= 64 {
+                consumed_bits |= 1u64 << pos;
+            } else {
+                consumed_vec[pos] = true;
+            }
+            let pv = patch_entries.as_slice()[pos].1;
             if !pv.is_null() {
                 w.key(tk);
                 write_merged_tape(w, Some(tv), pv);
@@ -926,8 +1218,13 @@ fn write_merged_tape(
             w.key(tk).value_tape(tv);
         }
     }
-    for (idx, (pk, pv)) in patch_entries.into_iter().enumerate() {
-        if !consumed[idx] && !pv.is_null() {
+    for (idx, &(pk, pv)) in patch_entries.as_slice().iter().enumerate() {
+        let was_consumed = if p_len <= 64 {
+            ((consumed_bits >> idx) & 1) != 0
+        } else {
+            consumed_vec[idx]
+        };
+        if !was_consumed && !pv.is_null() {
             w.key(pk);
             write_merged_tape(w, None, pv);
         }
@@ -1370,5 +1667,52 @@ mod tests {
             arena.root().get(&arena, "ok").and_then(|v| v.as_bool()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn auto_json_jsonc_routing_and_error_fidelity() {
+        assert!(!has_leading_jsonc(br#"  {"url":"https://a/b","c":"//x"}"#));
+        assert!(has_leading_jsonc(b"\xEF\xBB\xBF{\"a\":1}"));
+        assert!(has_leading_jsonc(b"  \n // hdr\n{\"a\":1}"));
+        assert!(!is_jsonc_candidate(
+            br#"{"url":"https://example.com/*not_comment*/","arr":"[1,2,]"}"#
+        ));
+        assert!(is_jsonc_candidate(br#"{"a": [1, 2, ]}"#));
+        assert!(is_jsonc_candidate(b"{\"a\": 1 /* mid */ }"));
+
+        let mut sc = crate::ParserScratch::new();
+        let mut tape = crate::Tape::new();
+        let mut plain = br#"{"a":42,"url":"https://x.test"}"#.to_vec();
+        assert_eq!(
+            parse_tape_auto_in_place(&mut plain, &mut sc, &mut tape).unwrap(),
+            AutoFormat::Json
+        );
+        assert_eq!(tape.root().get("a").and_then(|v| v.as_i64()), Some(42));
+
+        let mut trailing = br#"{"a": 42, "tags": ["x",],}"#.to_vec();
+        assert_eq!(
+            parse_tape_auto_in_place(&mut trailing, &mut sc, &mut tape).unwrap(),
+            AutoFormat::Jsonc
+        );
+        assert_eq!(tape.root().get("a").and_then(|v| v.as_i64()), Some(42));
+
+        let (flat, fmt) =
+            parse_flat_auto("\u{feff}// lead\n{\"k\": [1, 2,], /* c */ \"ok\": true}\n").unwrap();
+        assert_eq!(fmt, AutoFormat::Jsonc);
+        assert_eq!(
+            flat.root().get(&flat, "ok").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let mut bad_json_with_url = br#"{"url":"https://a","bad":@}"#.to_vec();
+        assert!(parse_tape_auto_in_place(&mut bad_json_with_url, &mut sc, &mut tape).is_err());
+
+        #[cfg(feature = "dom")]
+        {
+            let a = parse_auto(r#"{"a": 1, /* c */ }"#).unwrap();
+            assert_eq!(a.root().get(&a, "a").and_then(|v| v.as_i64()), Some(1));
+            let b = parse_auto_bytes(b"\xEF\xBB\xBF[10, 20,]").unwrap();
+            assert_eq!(b.root().get_index(&b, 1).and_then(|v| v.as_i64()), Some(20));
+        }
     }
 }

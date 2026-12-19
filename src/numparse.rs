@@ -395,21 +395,36 @@ pub(crate) fn validate_number_ptr_bounded(
     let lim = end_bound.min(bytes.len());
     unsafe { parse_number_bounded_sink(&bytes[..lim], pos, lim, ValidateSink) }
 }
+#[inline(always)]
+pub(crate) fn parse_number_ptr_bounded_in(
+    bytes: &[u8],
+    pos: usize,
+    end_bound: usize,
+    in_bmi: bool,
+) -> Result<Number, &'static str> {
+    if !in_bmi {
+        #[cfg(target_arch = "x86_64")]
+        if crate::detect::bmi2_popcnt() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+            unsafe fn fast(
+                bytes: &[u8],
+                pos: usize,
+                end_bound: usize,
+            ) -> Result<Number, &'static str> {
+                unsafe { parse_number_bounded_sink(bytes, pos, end_bound, ReturnNumber) }
+            }
+            return unsafe { fast(bytes, pos, end_bound) };
+        }
+    }
+    unsafe { parse_number_bounded_sink(bytes, pos, end_bound, ReturnNumber) }
+}
 #[inline]
 pub(crate) fn parse_number_ptr_bounded(
     bytes: &[u8],
     pos: usize,
     end_bound: usize,
 ) -> Result<Number, &'static str> {
-    #[cfg(target_arch = "x86_64")]
-    if crate::detect::bmi2_popcnt() {
-        #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-        unsafe fn fast(bytes: &[u8], pos: usize, end_bound: usize) -> Result<Number, &'static str> {
-            unsafe { parse_number_bounded_sink(bytes, pos, end_bound, ReturnNumber) }
-        }
-        return unsafe { fast(bytes, pos, end_bound) };
-    }
-    unsafe { parse_number_bounded_sink(bytes, pos, end_bound, ReturnNumber) }
+    parse_number_ptr_bounded_in(bytes, pos, end_bound, false)
 }
 #[inline(always)]
 pub(crate) fn parse_number_f64_bounded(
