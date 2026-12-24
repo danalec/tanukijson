@@ -1,0 +1,36 @@
+tanukijson — Notices
+====================
+
+License
+-------
+tanukijson — Copyright 2026 Dan Alec.
+
+Dual-licensed under **GNU AGPL-3.0-only** (`AGPL-3.0-only`, see
+[LICENSE](LICENSE)) for open-source use, or a **commercial license** for
+closed-source, proprietary, or SaaS deployments (contact `danalec@gmail.com`).
+See [COPYING](COPYING) for details.
+
+Third-Party Algorithmic References & Constant Tables
+----------------------------------------------------
+No third-party source files are vendored verbatim in this repository. The
+following algorithmic references and constant tables are adapted cleanly for
+`tanukijson` under their compatible permissive licenses:
+
+- `src/tesla/ngram.rs` (`RANK`): byte frequency rank table originating from
+  the `memchr` crate (https://github.com/BurntSushi/memchr, MIT OR Apache-2.0).
+
+- `src/pow5_table.rs` (`POW5_TABLE`) and `src/numparse.rs` (Eisel-Lemire):
+  precomputed 128-bit truncated powers-of-5 table (`q = -342..=308`) and the
+  Eisel-Lemire decimal-to-binary float conversion algorithm referencing
+  `simdjson` (https://github.com/simdjson/simdjson, Apache-2.0) and Daniel
+  Lemire's `fast_float` (Apache-2.0).
+
+- `src/dtoa.rs`: `no_std` shortest-roundtrip IEEE-754 `f64` formatting and
+  branchless SWAR `to_bcd8` digit packing adapted independently in Rust for
+  `tanukijson`.
+
+- `src/json_scan/` and `src/tape.rs`: SIMD structural classification
+  (`curlify` two-shuffle lookup, `ODD_BITS` escape parity, AVX-512 VBMI2
+  hardware index compression) and linearized tape architecture informed by
+  `simdjson` (Apache-2.0) and `simd-json` (https://github.com/simd-lite/simd-json,
+  Apache-2.0 / MIT), implemented independently in Rust for `tanukijson`.

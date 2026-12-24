@@ -1,0 +1,26 @@
+Licensing
+=========
+
+tanukijson — Copyright 2026 Dan Alec.
+
+tanukijson is dual-licensed under:
+
+- **GNU Affero General Public License v3.0 only** (`AGPL-3.0-only`) for
+  open-source use (see [LICENSE](LICENSE) for the full license text); or
+- A **commercial license** for closed-source, proprietary, or SaaS deployments
+  (contact `danalec@gmail.com`).
+
+Every Rust source file under `src/` and `examples/` carries:
+
+    // SPDX-License-Identifier: AGPL-3.0-only
+
+and `Cargo.toml` declares `license = "AGPL-3.0-only"`.
+
+See [NOTICE](NOTICE) for third-party algorithmic references and constant tables.
+
+Third-party dependencies
+------------------------
+
+Default features ship only first-party crates (`tanukijson` + `bpath-simd`),
+and `default-features = false` compiles with zero crate dependencies
+(`#![no_std] + alloc`).

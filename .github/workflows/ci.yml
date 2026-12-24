@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.os }}
+      - name: Run release tests & doc-tests (all default features)
+        run: cargo test --release
+      - name: Run release feature subset tests
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo test --release --no-default-features --lib
+          cargo test --release --no-default-features --doc
+          cargo test --release --no-default-features --features query --lib
+          cargo test --release --no-default-features --features dom --lib
+          cargo test --release --no-default-features --features venturi --lib
+          cargo test --release --no-default-features --features graph --lib
+      - name: Build examples
+        run: cargo build --release --examples
+      - name: Run debug tests (linux)
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo test --all-features --lib
+
+  lint-and-docs:
+    name: Format, Clippy, Cross-Targets & Docs
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown, i686-unknown-linux-gnu, x86_64-unknown-none, aarch64-unknown-none
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (feature matrix)
+        run: |
+          for f in "" "std" "dom" "query" "dom,query" "tesla" "venturi" "graph" "dom,query,tesla,venturi"; do
+            cargo clippy --lib --no-default-features ${f:+--features "$f"} -- -D warnings || exit 1
+          done
+      - name: Clippy (x86_64-unknown-none & aarch64-unknown-none no_std + alloc)
+        run: |
+          cargo clippy --no-default-features --features dom,query --lib --target x86_64-unknown-none -- -D warnings
+          cargo clippy --no-default-features --features dom,query --lib --target aarch64-unknown-none -- -D warnings
+      - name: Clippy (wasm32-unknown-unknown)
+        run: cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy (wasm32 +simd128)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy (i686-unknown-linux-gnu)
+        run: cargo clippy --target i686-unknown-linux-gnu --all-targets -- -D warnings
+      - name: Build docs (all features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+      - name: Build docs (minimal std core)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --no-default-features
+      - name: Dry-run crates.io package
+        run: cargo publish --dry-run --allow-dirty
+
+  spdx:
+    name: License & SPDX Headers
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify zero third-party crates
+        run: |
+          python3 - <<'EOF'
+          import tomllib
+
+          ALLOWED = {"tanukijson", "tanuki_ref", "bpath", "bpath-simd"}
+          with open("Cargo.toml", "rb") as fh:
+              manifest = tomllib.load(fh)
+          for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+              deps = set(manifest.get(section, {}).keys())
+              bad = deps - ALLOWED
+              assert not bad, f"Cargo.toml [{section}] contains forbidden third-party crates: {sorted(bad)}"
+
+          for lock_path in ("Cargo.lock", "scripts/simdjson-bench/tanuki_ref/Cargo.lock"):
+              with open(lock_path, "rb") as fh:
+                  lock = tomllib.load(fh)
+              pkgs = {p["name"] for p in lock.get("package", [])}
+              bad = pkgs - ALLOWED
+              assert not bad, f"{lock_path} contains forbidden third-party crates: {sorted(bad)}"
+              print(f"{lock_path}: verified 0 third-party crates ({sorted(pkgs)})")
+          EOF
+      - name: Verify SPDX headers and required license files
+        run: |
+          python3 - <<'EOF'
+          import glob, os
+
+          for required in ["LICENSE", "COPYING", "NOTICE"]:
+              assert os.path.isfile(required), f"Missing license/notice file: {required}"
+
+          files = sorted(glob.glob("src/**/*.rs", recursive=True) + glob.glob("examples/**/*.rs", recursive=True))
+          assert files, "No Rust source files found"
+          for path in files:
+              with open(path, encoding="utf-8") as fh:
+                  lines = fh.read().splitlines()
+              assert lines and lines[0] == "// SPDX-License-Identifier: AGPL-3.0-only", f"{path}: missing SPDX header"
+              assert not any("Copyright" in line for line in lines[:10]), f"{path}: unexpected Copyright header"
+          print(f"Verified {len(files)} Rust files and license files.")
+          EOF
