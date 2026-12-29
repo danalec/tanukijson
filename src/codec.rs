@@ -68,6 +68,18 @@ pub struct CodecError {
     message: String,
     line: usize,
     col: usize,
+    byte_offset: usize,
+    path: Option<Box<str>>,
+}
+
+#[inline]
+fn is_simple_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 impl CodecError {
@@ -79,6 +91,8 @@ impl CodecError {
             message: format!("{msg}"),
             line: 0,
             col: 0,
+            byte_offset: 0,
+            path: None,
         }
     }
 
@@ -90,6 +104,8 @@ impl CodecError {
             message: format!("missing required JSON field `{field}`"),
             line: 0,
             col: 0,
+            byte_offset: 0,
+            path: None,
         }
     }
 
@@ -101,6 +117,8 @@ impl CodecError {
             message: String::from("JSON does not allow NaN or infinite floating-point numbers"),
             line: 0,
             col: 0,
+            byte_offset: 0,
+            path: None,
         }
     }
 
@@ -111,6 +129,101 @@ impl CodecError {
             message: String::from(msg),
             line: 0,
             col: 0,
+            byte_offset: 0,
+            path: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn at_tok(doc: &[u8], tp: *const u32, te: *const u32, msg: &'static str) -> Self {
+        let pos = if tp < te {
+            unsafe { *tp as usize }
+        } else {
+            doc.len()
+        };
+        Self::at_pos(doc, pos, msg)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn at_pos(doc: &[u8], pos: usize, msg: &'static str) -> Self {
+        let clamped = pos.min(doc.len());
+        let (line, col) = crate::index_parser::line_col(doc, clamped);
+        Self {
+            message: String::from(msg),
+            line,
+            col,
+            byte_offset: clamped,
+            path: None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn at_pos_fmt(doc: &[u8], pos: usize, msg: String) -> Self {
+        let clamped = pos.min(doc.len());
+        let (line, col) = crate::index_parser::line_col(doc, clamped);
+        Self {
+            message: msg,
+            line,
+            col,
+            byte_offset: clamped,
+            path: None,
+        }
+    }
+
+    /// Prepend an outer object field step onto the JSONPath diagnostic trail (e.g. `$.orders[3].qty`).
+    #[cold]
+    #[inline(never)]
+    pub fn with_field(mut self, field: &str) -> Self {
+        let suffix = self
+            .path
+            .as_deref()
+            .and_then(|p| p.strip_prefix('$'))
+            .unwrap_or("");
+        let next = if is_simple_ident(field) {
+            format!("$.{field}{suffix}")
+        } else {
+            format!("$[{field:?}]{suffix}")
+        };
+        self.path = Some(next.into_boxed_str());
+        self
+    }
+
+    /// Prepend an outer array index step onto the JSONPath diagnostic trail (e.g. `$[3].qty`).
+    #[cold]
+    #[inline(never)]
+    pub fn with_index(mut self, index: usize) -> Self {
+        let suffix = self
+            .path
+            .as_deref()
+            .and_then(|p| p.strip_prefix('$'))
+            .unwrap_or("");
+        self.path = Some(format!("$[{index}]{suffix}").into_boxed_str());
+        self
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn shift_window(&mut self, prefix: &[u8], byte_shift: usize) {
+        if prefix.is_empty() && byte_shift == 0 {
+            return;
+        }
+        if self.line > 0 {
+            let prior_lines = crate::index_parser::count_newlines_fast(prefix);
+            if self.line == 1 && !prefix.is_empty() && prefix.last() != Some(&b'\n') {
+                let ls = prefix
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                let extra_cols = prefix[ls..].iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+                self.col = self.col.saturating_add(extra_cols);
+            }
+            self.line = self.line.saturating_add(prior_lines);
+        }
+        if self.byte_offset > 0 || self.line > 0 {
+            self.byte_offset = self.byte_offset.saturating_add(byte_shift);
         }
     }
 
@@ -131,19 +244,30 @@ impl CodecError {
     pub fn col(&self) -> usize {
         self.col
     }
+
+    /// 0-based byte offset in the input document (`0` when unknown or at byte 0).
+    #[inline]
+    pub fn byte_offset(&self) -> usize {
+        self.byte_offset
+    }
+
+    /// JSONPath trail to the failing field or element (e.g. `Some("$.orders[3].qty")`), if available.
+    #[inline]
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
 }
 
 impl fmt::Display for CodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)?;
         if self.line > 0 {
-            write!(
-                f,
-                "{} at line {}, column {}",
-                self.message, self.line, self.col
-            )
-        } else {
-            f.write_str(&self.message)
+            write!(f, " at line {}, column {}", self.line, self.col)?;
         }
+        if let Some(p) = &self.path {
+            write!(f, " (path: {p})")?;
+        }
+        Ok(())
     }
 }
 
@@ -156,6 +280,8 @@ impl From<JsonParseError> for CodecError {
             message: e.message,
             line: e.line,
             col: e.col,
+            byte_offset: 0,
+            path: None,
         }
     }
 }
@@ -200,9 +326,32 @@ impl<'a, const PRETTY: bool> CodecWriter<'a, PRETTY> {
         }
     }
 
+    #[cfg(feature = "std")]
+    #[inline]
+    fn with_sink(
+        buf: &'a mut Vec<u8>,
+        sink: &'a mut crate::serialize::RawSinkState,
+        chunk_cap: usize,
+        mode: u8,
+    ) -> Self {
+        Self {
+            raw: RawBuf::with_sink(buf, sink, chunk_cap),
+            depth: 0,
+            mode,
+        }
+    }
+
     #[inline(always)]
     fn finish(self) {
         self.raw.finish();
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn finish_writer(self) -> Result<(), CodecError> {
+        self.raw
+            .finish_writer()
+            .map_err(|e| CodecError::custom(format!("I/O write error: {e}")))
     }
 
     /// Ensure at least `extra` additional bytes of capacity are reserved.
@@ -466,6 +615,12 @@ impl<'c, 'de, 's, 'b> CodecReader<'c, 'de, 's, 'b> {
         Self { val, scratch }
     }
 
+    #[inline(always)]
+    pub(crate) fn pos_err(&self, msg: &'static str) -> CodecError {
+        let (doc, tp, te) = self.val.doc_and_tok();
+        CodecError::at_tok(doc, tp, te, msg)
+    }
+
     /// Peek the first byte of the unread JSON value without consuming it.
     #[inline(always)]
     pub fn peek_byte(&self) -> Result<u8, CodecError> {
@@ -493,52 +648,73 @@ impl<'c, 'de, 's, 'b> CodecReader<'c, 'de, 's, 'b> {
     /// Consume a boolean literal.
     #[inline(always)]
     pub fn read_bool(self) -> Result<bool, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.as_bool()? {
             Some(v) => Ok(v),
-            None => Err(CodecError::msg_static("expected JSON boolean")),
+            None => Err(CodecError::at_tok(doc, tp, te, "expected JSON boolean")),
         }
     }
 
     /// Consume an unsigned 64-bit integer.
     #[inline(always)]
     pub fn read_u64(self) -> Result<u64, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.as_u64()? {
             Some(v) => Ok(v),
-            None => Err(CodecError::msg_static("expected 64-bit unsigned integer")),
+            None => Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
+                "expected 64-bit unsigned integer",
+            )),
         }
     }
 
     /// Consume a signed 64-bit integer.
     #[inline(always)]
     pub fn read_i64(self) -> Result<i64, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.as_i64()? {
             Some(v) => Ok(v),
-            None => Err(CodecError::msg_static("expected 64-bit signed integer")),
+            None => Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
+                "expected 64-bit signed integer",
+            )),
         }
     }
 
     /// Consume an unsigned 128-bit integer.
     #[inline]
     pub fn read_u128(self) -> Result<u128, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         let raw = self.val.raw_slice()?;
         raw.parse::<u128>()
-            .map_err(|_| CodecError::msg_static("expected 128-bit unsigned integer"))
+            .map_err(|_| CodecError::at_tok(doc, tp, te, "expected 128-bit unsigned integer"))
     }
 
     /// Consume a signed 128-bit integer.
     #[inline]
     pub fn read_i128(self) -> Result<i128, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         let raw = self.val.raw_slice()?;
         raw.parse::<i128>()
-            .map_err(|_| CodecError::msg_static("expected 128-bit signed integer"))
+            .map_err(|_| CodecError::at_tok(doc, tp, te, "expected 128-bit signed integer"))
     }
 
     /// Consume an IEEE-754 `f64` number.
     #[inline(always)]
     pub fn read_f64(self) -> Result<f64, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.as_f64()? {
             Some(v) => Ok(v),
-            None => Err(CodecError::msg_static("expected floating-point number")),
+            None => Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
+                "expected floating-point number",
+            )),
         }
     }
 
@@ -548,30 +724,36 @@ impl<'c, 'de, 's, 'b> CodecReader<'c, 'de, 's, 'b> {
     /// `String` for fields that may contain escape sequences.
     #[inline(always)]
     pub fn read_borrowed_str(self) -> Result<&'de str, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.into_borrowed_str_only()? {
             Ok(s) => Ok(s),
-            Err(true) => Err(CodecError::msg_static(
+            Err(true) => Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
                 "cannot borrow escaped JSON string as &str; use Cow<str> or String",
             )),
-            Err(false) => Err(CodecError::msg_static("expected JSON string")),
+            Err(false) => Err(CodecError::at_tok(doc, tp, te, "expected JSON string")),
         }
     }
 
     /// Read a JSON string into `Cow<'de, str>`, borrowing zero-copy when unescaped.
     #[inline(always)]
     pub fn read_cow_str(self) -> Result<Cow<'de, str>, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.as_str()? {
             Some(c) => Ok(c),
-            None => Err(CodecError::msg_static("expected JSON string")),
+            None => Err(CodecError::at_tok(doc, tp, te, "expected JSON string")),
         }
     }
 
     /// Read a JSON string into an owned `String`.
     #[inline(always)]
     pub fn read_string(self) -> Result<String, CodecError> {
+        let (doc, tp, te) = self.val.doc_and_tok();
         match self.val.decode_str_ref(self.scratch)? {
             Some(DecodedStr::Borrowed(s) | DecodedStr::Unescaped(s)) => Ok(s.to_owned()),
-            None => Err(CodecError::msg_static("expected JSON string")),
+            None => Err(CodecError::at_tok(doc, tp, te, "expected JSON string")),
         }
     }
 
@@ -588,12 +770,117 @@ impl<'c, 'de, 's, 'b> CodecReader<'c, 'de, 's, 'b> {
     }
 
     #[doc(hidden)]
+    #[inline]
+    pub fn __doc_and_pos(&self) -> (&'de [u8], usize) {
+        let (doc, tp, te) = self.val.doc_and_tok();
+        let pos = if tp < te {
+            unsafe { *tp as usize }
+        } else {
+            doc.len()
+        };
+        (doc, pos)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __pos_err(&self, msg: &'static str) -> CodecError {
+        self.pos_err(msg)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn __unknown_variant(&self, tag: &str) -> CodecError {
+        let (doc, tp, te) = self.val.doc_and_tok();
+        let pos = if tp < te {
+            unsafe { *tp as usize }
+        } else {
+            doc.len()
+        };
+        CodecError::at_pos_fmt(doc, pos, format!("unknown enum variant `{tag}`"))
+    }
+
+    #[doc(hidden)]
     #[inline(always)]
     pub fn __begin_object(
         self,
     ) -> Result<(CodecObjectCursor<'c, 'de, 's>, &'b mut Vec<u8>), CodecError> {
         let obj = self.val.object()?;
         Ok((CodecObjectCursor { obj }, self.scratch))
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn __begin_tagged_object(
+        self,
+        quoted_tag_colon: &[u8],
+        tag_name: &'static str,
+    ) -> Result<
+        (
+            Cow<'de, str>,
+            CodecTaggedObject<'c, 'de, 's>,
+            &'b mut Vec<u8>,
+            usize,
+            &'de [u8],
+        ),
+        CodecError,
+    > {
+        let (doc, start_tp, te) = self.val.doc_and_tok();
+        let obj_pos = if start_tp < te {
+            unsafe { *start_tp as usize }
+        } else {
+            doc.len()
+        };
+        // Fork cursor at `{` before consuming `self.val` in case `$tag` is not the first key.
+        let forked = unsafe { self.val.fork_cur_at(start_tp) };
+        let (mut obj, scratch) = self.__begin_object()?;
+        let first_tag = obj
+            .__try_first(quoted_tag_colon)
+            .map(|tag_val| tag_val.__with_scratch(&mut *scratch).read_cow_str());
+        if let Some(res) = first_tag {
+            let tag = res.map_err(|e| e.with_field(tag_name))?;
+            return Ok((tag, CodecTaggedObject::First(obj), scratch, obj_pos, doc));
+        }
+        let mut kb = Vec::new();
+        let mut found_tag: Option<Cow<'de, str>> = None;
+        while let Some((k, v)) = obj.__next_field(&mut kb)? {
+            if k == tag_name {
+                found_tag = Some(
+                    v.__with_scratch(&mut *scratch)
+                        .read_cow_str()
+                        .map_err(|e| e.with_field(tag_name))?,
+                );
+            } else {
+                v.skip();
+            }
+        }
+        let tag = found_tag.ok_or_else(|| {
+            CodecError::at_pos_fmt(
+                doc,
+                obj_pos,
+                format!("missing required enum tag field `{tag_name}`"),
+            )
+        })?;
+        Ok((
+            tag,
+            CodecTaggedObject::Rewind(forked),
+            scratch,
+            obj_pos,
+            doc,
+        ))
+    }
+}
+
+#[doc(hidden)]
+pub enum CodecTaggedObject<'c, 'de, 's> {
+    First(CodecObjectCursor<'c, 'de, 's>),
+    Rewind(TokenOndemand<'de, 's>),
+}
+
+impl<'c, 'de, 's> CodecTaggedObject<'c, 'de, 's> {
+    #[inline]
+    pub fn __unknown_err(doc: &[u8], pos: usize, tag: &str) -> CodecError {
+        CodecError::at_pos_fmt(doc, pos, format!("unknown enum variant `{tag}`"))
     }
 }
 
@@ -623,6 +910,40 @@ pub struct CodecObjectCursor<'c, 'de, 's> {
 }
 
 impl<'c, 'de, 's> CodecObjectCursor<'c, 'de, 's> {
+    #[inline]
+    pub fn __from_ondemand(od: &'c mut TokenOndemand<'de, 's>) -> Result<Self, CodecError> {
+        let obj = od.root()?.object()?;
+        Ok(Self { obj })
+    }
+
+    #[inline]
+    pub fn __doc_and_pos(&self) -> (&'de [u8], usize) {
+        let (doc, tp, te) = self.obj.doc_and_tok();
+        let pos = if tp < te {
+            unsafe { *tp as usize }
+        } else {
+            doc.len()
+        };
+        (doc, pos)
+    }
+
+    #[inline]
+    pub fn __pos_err(&self, msg: &'static str) -> CodecError {
+        let (doc, tp, te) = self.obj.doc_and_tok();
+        CodecError::at_tok(doc, tp, te, msg)
+    }
+
+    #[inline]
+    pub fn __pos_err_fmt(&self, msg: String) -> CodecError {
+        let (doc, tp, te) = self.obj.doc_and_tok();
+        let pos = if tp < te {
+            unsafe { *tp as usize }
+        } else {
+            doc.len()
+        };
+        CodecError::at_pos_fmt(doc, pos, msg)
+    }
+
     #[inline(always)]
     pub fn __try_first(&mut self, quoted_colon: &[u8]) -> Option<CodecValue<'_, 'de, 's>> {
         self.obj
@@ -739,9 +1060,12 @@ pub trait JsonDeserialize<'de>: Sized {
         let (val, scratch) = r.into_parts();
         let mut arr = val.array()?;
         let mut out = Vec::new();
+        let mut idx = 0usize;
         while let Some(elem) = arr.next_value()? {
-            let v = Self::json_deserialize(CodecReader::new(elem, scratch))?;
+            let v = Self::json_deserialize(CodecReader::new(elem, scratch))
+                .map_err(|e| e.with_index(idx))?;
             fast_push(&mut out, v);
+            idx += 1;
         }
         Ok(out)
     }
@@ -948,30 +1272,226 @@ pub fn to_string_pretty<T: JsonSerialize + ?Sized>(value: &T) -> Result<String, 
     Ok(unsafe { String::from_utf8_unchecked(bytes) })
 }
 
-/// Serialize `value` as compact JSON into any [`std::io::Write`] sink.
+#[cfg(feature = "std")]
+const STREAM_IO_BUF_CAP: usize = 64 * 1024;
+
+/// Serialize `value` as compact JSON directly into any [`std::io::Write`] sink using a bounded
+/// 64 KiB `O(1)` memory buffer inside a whole-pass SIMD region.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn to_writer<W: std::io::Write, T: JsonSerialize + ?Sized>(
     mut writer: W,
     value: &T,
 ) -> Result<(), CodecError> {
-    let bytes = to_vec(value)?;
-    writer
-        .write_all(&bytes)
-        .map_err(|e| CodecError::custom(format!("I/O write error: {e}")))
+    let mut buf = Vec::new();
+    let mut sink = crate::serialize::RawSinkState::new(&mut writer);
+    let mode = select_escape_mode();
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if mode == MODE_AVX512 {
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt,avx2")]
+        unsafe fn run_512<T: JsonSerialize + ?Sized>(
+            buf: &mut Vec<u8>,
+            sink: &mut crate::serialize::RawSinkState,
+            val: &T,
+        ) -> Result<(), CodecError> {
+            let mut w = CodecWriter::<false>::with_sink(buf, sink, STREAM_IO_BUF_CAP, MODE_AVX512);
+            val.json_serialize(&mut w)?;
+            w.finish_writer()
+        }
+        return unsafe { run_512(&mut buf, &mut sink, value) };
+    }
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if mode == MODE_AVX2 {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn run_avx2<T: JsonSerialize + ?Sized>(
+            buf: &mut Vec<u8>,
+            sink: &mut crate::serialize::RawSinkState,
+            val: &T,
+        ) -> Result<(), CodecError> {
+            let mut w = CodecWriter::<false>::with_sink(buf, sink, STREAM_IO_BUF_CAP, MODE_AVX2);
+            val.json_serialize(&mut w)?;
+            w.finish_writer()
+        }
+        return unsafe { run_avx2(&mut buf, &mut sink, value) };
+    }
+    let mut w = CodecWriter::<false>::with_sink(&mut buf, &mut sink, STREAM_IO_BUF_CAP, mode);
+    value.json_serialize(&mut w)?;
+    w.finish_writer()
 }
 
-/// Serialize `value` as 2-space pretty-printed JSON into any [`std::io::Write`] sink.
+/// Serialize `value` as 2-space pretty-printed JSON directly into any [`std::io::Write`] sink
+/// using a bounded 64 KiB `O(1)` memory buffer.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub fn to_writer_pretty<W: std::io::Write, T: JsonSerialize + ?Sized>(
     mut writer: W,
     value: &T,
 ) -> Result<(), CodecError> {
-    let bytes = to_vec_pretty(value)?;
-    writer
-        .write_all(&bytes)
-        .map_err(|e| CodecError::custom(format!("I/O write error: {e}")))
+    let mut buf = Vec::new();
+    let mut sink = crate::serialize::RawSinkState::new(&mut writer);
+    let mode = select_escape_mode();
+    let mut w = CodecWriter::<true>::with_sink(&mut buf, &mut sink, STREAM_IO_BUF_CAP, mode);
+    value.json_serialize(&mut w)?;
+    w.finish_writer()
+}
+
+/// Stream an arbitrary iterator of `items` as newline-delimited JSON (`\n` after each record)
+/// into `writer` in 64 KiB `O(1)` memory chunks inside a single whole-pass SIMD region.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub fn encode_ndjson_to_writer<W, I, T>(mut writer: W, items: I) -> Result<(), CodecError>
+where
+    W: std::io::Write,
+    I: IntoIterator<Item = T>,
+    T: JsonSerialize,
+{
+    let mut buf = Vec::new();
+    let mut sink = crate::serialize::RawSinkState::new(&mut writer);
+    let mode = select_escape_mode();
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if mode == MODE_AVX512 {
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,lzcnt,popcnt,avx2")]
+        unsafe fn run_512<I: IntoIterator<Item = T>, T: JsonSerialize>(
+            buf: &mut Vec<u8>,
+            sink: &mut crate::serialize::RawSinkState,
+            items: I,
+        ) -> Result<(), CodecError> {
+            let mut w = CodecWriter::<false>::with_sink(buf, sink, STREAM_IO_BUF_CAP, MODE_AVX512);
+            for item in items {
+                item.json_serialize(&mut w)?;
+                w.raw.write_byte(b'\n');
+            }
+            w.finish_writer()
+        }
+        return unsafe { run_512(&mut buf, &mut sink, items) };
+    }
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if mode == MODE_AVX2 {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn run_avx2<I: IntoIterator<Item = T>, T: JsonSerialize>(
+            buf: &mut Vec<u8>,
+            sink: &mut crate::serialize::RawSinkState,
+            items: I,
+        ) -> Result<(), CodecError> {
+            let mut w = CodecWriter::<false>::with_sink(buf, sink, STREAM_IO_BUF_CAP, MODE_AVX2);
+            for item in items {
+                item.json_serialize(&mut w)?;
+                w.raw.write_byte(b'\n');
+            }
+            w.finish_writer()
+        }
+        return unsafe { run_avx2(&mut buf, &mut sink, items) };
+    }
+    let mut w = CodecWriter::<false>::with_sink(&mut buf, &mut sink, STREAM_IO_BUF_CAP, mode);
+    for item in items {
+        item.json_serialize(&mut w)?;
+        w.raw.write_byte(b'\n');
+    }
+    w.finish_writer()
+}
+
+/// Deserialize an owned `T` from any [`std::io::Read`] source with fused Stage-1 SIMD UTF-8 validation.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub fn from_reader<R, T>(mut reader: R) -> Result<T, CodecError>
+where
+    R: std::io::Read,
+    T: for<'de> JsonDeserialize<'de>,
+{
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| CodecError::custom(format!("I/O read error: {e}")))?;
+    from_slice(&bytes)
+}
+
+/// Stream typed NDJSON records from any [`std::io::Read`] source in bounded 64 KiB `O(1)` memory
+/// windows with fused Stage-1 SIMD UTF-8 validation and global line-number tracking on error.
+///
+/// Returning `Ok(false)` from `on_item` stops reading early cleanly.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub fn for_each_ndjson_reader<R, T, F>(mut reader: R, mut on_item: F) -> Result<(), CodecError>
+where
+    R: std::io::Read,
+    T: for<'de> JsonDeserialize<'de>,
+    F: FnMut(T) -> Result<bool, CodecError>,
+{
+    let mut buf = alloc::vec![0u8; STREAM_IO_BUF_CAP];
+    let mut filled = 0usize;
+    let mut prior_lines = 0usize;
+    let mut prior_bytes = 0usize;
+    let mut stopped = false;
+
+    with_tls_scratch(|sc| {
+        loop {
+            if filled == buf.len() {
+                buf.resize(buf.len().saturating_mul(2), 0);
+            }
+            let n = match reader.read(&mut buf[filled..]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(CodecError::custom(format!("I/O read error: {e}"))),
+            };
+            if n == 0 {
+                if filled > 0 {
+                    let window = &buf[..filled];
+                    if let Err(mut err) = stream_ndjson_impl::<true, T, _>(window, sc, |item| {
+                        let keep = on_item(item)?;
+                        if !keep {
+                            stopped = true;
+                        }
+                        Ok(keep)
+                    }) {
+                        err.line = if err.line > 0 {
+                            err.line.saturating_add(prior_lines)
+                        } else {
+                            0
+                        };
+                        err.byte_offset = err.byte_offset.saturating_add(prior_bytes);
+                        return Err(err);
+                    }
+                }
+                break;
+            }
+            filled += n;
+            let Some(last_nl) = buf[..filled].iter().rposition(|&b| b == b'\n') else {
+                continue;
+            };
+            let end = last_nl + 1;
+            let window = &buf[..end];
+            if let Err(mut err) = stream_ndjson_impl::<true, T, _>(window, sc, |item| {
+                let keep = on_item(item)?;
+                if !keep {
+                    stopped = true;
+                }
+                Ok(keep)
+            }) {
+                err.line = if err.line > 0 {
+                    err.line.saturating_add(prior_lines)
+                } else {
+                    0
+                };
+                err.byte_offset = err.byte_offset.saturating_add(prior_bytes);
+                return Err(err);
+            }
+            if stopped {
+                break;
+            }
+            prior_lines =
+                prior_lines.saturating_add(crate::index_parser::count_newlines_fast(window));
+            prior_bytes = prior_bytes.saturating_add(end);
+            buf.copy_within(end..filled, 0);
+            filled -= end;
+        }
+        Ok(())
+    })
 }
 
 fn stream_ndjson_impl<'de, const CHECK_UTF8: bool, T, F>(
@@ -1124,10 +1644,17 @@ where
         },
     );
     let mut total = 0usize;
-    for r in &results {
+    for (idx, r) in results.iter().enumerate() {
         match r {
             Ok(v) => total += v.len(),
-            Err(e) => return Err(e.clone()),
+            Err(e) => {
+                let mut err = e.clone();
+                let chunk_off = (chunks[idx].as_ptr() as usize) - (bytes.as_ptr() as usize);
+                if chunk_off > 0 {
+                    err.shift_window(&bytes[..chunk_off], chunk_off);
+                }
+                return Err(err);
+            }
         }
     }
     let mut out = Vec::with_capacity(total);
@@ -1341,8 +1868,9 @@ impl<'de> JsonDeserialize<'de> for Number {
     #[inline]
     fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
         let (val, _) = r.into_parts();
+        let (doc, tp, te) = val.doc_and_tok();
         val.into_number()?
-            .ok_or_else(|| CodecError::msg_static("expected JSON number"))
+            .ok_or_else(|| CodecError::at_tok(doc, tp, te, "expected JSON number"))
     }
 }
 
@@ -1519,9 +2047,11 @@ macro_rules! impl_small_uint {
             impl<'de> JsonDeserialize<'de> for $ty {
                 #[inline(always)]
                 fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+                    let (doc, tp, te) = r.val.doc_and_tok();
                     let n = r.read_u64()?;
-                    <$ty>::try_from(n)
-                        .map_err(|_| CodecError::msg_static("unsigned integer out of target range"))
+                    <$ty>::try_from(n).map_err(|_| {
+                        CodecError::at_tok(doc, tp, te, "unsigned integer out of target range")
+                    })
                 }
             }
         )*
@@ -1544,9 +2074,11 @@ macro_rules! impl_small_sint {
             impl<'de> JsonDeserialize<'de> for $ty {
                 #[inline(always)]
                 fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+                    let (doc, tp, te) = r.val.doc_and_tok();
                     let n = r.read_i64()?;
-                    <$ty>::try_from(n)
-                        .map_err(|_| CodecError::msg_static("signed integer out of target range"))
+                    <$ty>::try_from(n).map_err(|_| {
+                        CodecError::at_tok(doc, tp, te, "signed integer out of target range")
+                    })
                 }
             }
         )*
@@ -1695,6 +2227,12 @@ impl<'de> JsonDeserialize<'de> for f64 {
 
 impl JsonSerialize for f32 {
     const MIN_JSON_BYTES: usize = 3;
+
+    #[inline(always)]
+    fn __as_f64(&self) -> Option<f64> {
+        Some(f64::from(*self))
+    }
+
     #[inline(always)]
     fn json_serialize<const PRETTY: bool>(
         &self,
@@ -1706,8 +2244,24 @@ impl JsonSerialize for f32 {
 
 impl<'de> JsonDeserialize<'de> for f32 {
     #[inline(always)]
+    fn __from_f64(v: f64) -> Option<Self> {
+        let f = v as f32;
+        f.is_finite().then_some(f)
+    }
+
+    #[inline(always)]
     fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
-        Ok(r.read_f64()? as f32)
+        let (doc, tp, te) = r.val.doc_and_tok();
+        let v = r.read_f64()? as f32;
+        if !v.is_finite() {
+            return Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
+                "floating-point number out of f32 range",
+            ));
+        }
+        Ok(v)
     }
 }
 
@@ -1728,20 +2282,27 @@ impl<'de> JsonDeserialize<'de> for char {
     #[inline]
     fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
         let (val, scratch) = r.into_parts();
+        let (doc, tp, te) = val.doc_and_tok();
         let s = match val.decode_str_ref(scratch)? {
             Some(DecodedStr::Borrowed(s) | DecodedStr::Unescaped(s)) => s,
             None => {
-                return Err(CodecError::msg_static(
+                return Err(CodecError::at_tok(
+                    doc,
+                    tp,
+                    te,
                     "expected single-character JSON string",
                 ));
             }
         };
         let mut chars = s.chars();
-        let ch = chars
-            .next()
-            .ok_or_else(|| CodecError::msg_static("expected single character, got empty string"))?;
+        let ch = chars.next().ok_or_else(|| {
+            CodecError::at_tok(doc, tp, te, "expected single character, got empty string")
+        })?;
         if chars.next().is_some() {
-            return Err(CodecError::msg_static(
+            return Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
                 "expected single character, got multi-character string",
             ));
         }
@@ -1825,6 +2386,10 @@ impl<T: JsonSerialize + ?Sized> JsonSerialize for &T {
         (**self).byte_hint()
     }
     #[inline(always)]
+    fn __as_f64(&self) -> Option<f64> {
+        (**self).__as_f64()
+    }
+    #[inline(always)]
     fn json_serialize<const PRETTY: bool>(
         &self,
         w: &mut CodecWriter<'_, PRETTY>,
@@ -1838,6 +2403,10 @@ impl<T: JsonSerialize + ?Sized> JsonSerialize for &mut T {
     #[inline(always)]
     fn byte_hint(&self) -> usize {
         (**self).byte_hint()
+    }
+    #[inline(always)]
+    fn __as_f64(&self) -> Option<f64> {
+        (**self).__as_f64()
     }
     #[inline(always)]
     fn json_serialize<const PRETTY: bool>(
@@ -1885,6 +2454,13 @@ impl<T: JsonSerialize + ?Sized> JsonSerialize for Rc<T> {
     }
 }
 
+impl<'de, T: JsonDeserialize<'de>> JsonDeserialize<'de> for Rc<T> {
+    #[inline]
+    fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+        T::json_deserialize(r).map(Rc::new)
+    }
+}
+
 impl<T: JsonSerialize + ?Sized> JsonSerialize for Arc<T> {
     const MIN_JSON_BYTES: usize = T::MIN_JSON_BYTES;
     #[inline(always)]
@@ -1897,6 +2473,499 @@ impl<T: JsonSerialize + ?Sized> JsonSerialize for Arc<T> {
         w: &mut CodecWriter<'_, PRETTY>,
     ) -> Result<(), CodecError> {
         (**self).json_serialize(w)
+    }
+}
+
+impl<'de, T: JsonDeserialize<'de>> JsonDeserialize<'de> for Arc<T> {
+    #[inline]
+    fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+        T::json_deserialize(r).map(Arc::new)
+    }
+}
+
+macro_rules! impl_smart_str_and_slice {
+    ($($ptr:ident),* $(,)?) => {
+        $(
+            impl<'de> JsonDeserialize<'de> for $ptr<str> {
+                #[inline]
+                fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+                    let (val, scratch) = r.into_parts();
+                    let (doc, tp, te) = val.doc_and_tok();
+                    match val.decode_str_ref(scratch)? {
+                        Some(DecodedStr::Borrowed(s) | DecodedStr::Unescaped(s)) => Ok($ptr::from(s)),
+                        None => Err(CodecError::at_tok(doc, tp, te, "expected JSON string")),
+                    }
+                }
+            }
+
+            impl JsonMapKeyEncode for $ptr<str> {
+                #[inline(always)]
+                fn encode_map_key<const PRETTY: bool>(
+                    &self,
+                    w: &mut CodecWriter<'_, PRETTY>,
+                ) -> Result<(), CodecError> {
+                    w.write_dynamic_key(self);
+                    Ok(())
+                }
+            }
+
+            impl<'de> JsonMapKey<'de> for $ptr<str> {
+                #[inline]
+                fn decode_map_key(decoded: MapKeyStr<'de, '_>) -> Result<Self, CodecError> {
+                    Ok($ptr::from(decoded.as_str()))
+                }
+            }
+
+            impl<'de, T: JsonDeserialize<'de>> JsonDeserialize<'de> for $ptr<[T]> {
+                #[inline]
+                fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+                    Vec::<T>::json_deserialize(r).map($ptr::from)
+                }
+            }
+        )*
+    };
+}
+
+impl_smart_str_and_slice!(Box, Rc, Arc);
+
+macro_rules! impl_nonzero_int {
+    (
+        uint: $($nz_u:ty => $prim_u:ty),* ;
+        sint: $($nz_i:ty => $prim_i:ty),*
+    ) => {
+        $(
+            impl JsonSerialize for $nz_u {
+                #[inline(always)]
+                fn json_serialize<const PRETTY: bool>(
+                    &self,
+                    w: &mut CodecWriter<'_, PRETTY>,
+                ) -> Result<(), CodecError> {
+                    self.get().json_serialize(w)
+                }
+            }
+            impl<'de> JsonDeserialize<'de> for $nz_u {
+                #[inline]
+                fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+                    let (doc, tp, te) = r.val.doc_and_tok();
+                    let n = <$prim_u>::json_deserialize(r)?;
+                    <$nz_u>::new(n).ok_or_else(|| {
+                        CodecError::at_tok(doc, tp, te, "expected non-zero unsigned integer")
+                    })
+                }
+            }
+            impl JsonMapKeyEncode for $nz_u {
+                #[inline(always)]
+                fn encode_map_key<const PRETTY: bool>(
+                    &self,
+                    w: &mut CodecWriter<'_, PRETTY>,
+                ) -> Result<(), CodecError> {
+                    self.get().encode_map_key(w)
+                }
+            }
+            impl<'de> JsonMapKey<'de> for $nz_u {
+                #[inline]
+                fn decode_map_key(decoded: MapKeyStr<'de, '_>) -> Result<Self, CodecError> {
+                    let n = <$prim_u>::decode_map_key(decoded)?;
+                    <$nz_u>::new(n)
+                        .ok_or_else(|| CodecError::msg_static("zero is not valid for NonZero map key"))
+                }
+            }
+        )*
+        $(
+            impl JsonSerialize for $nz_i {
+                #[inline(always)]
+                fn json_serialize<const PRETTY: bool>(
+                    &self,
+                    w: &mut CodecWriter<'_, PRETTY>,
+                ) -> Result<(), CodecError> {
+                    self.get().json_serialize(w)
+                }
+            }
+            impl<'de> JsonDeserialize<'de> for $nz_i {
+                #[inline]
+                fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+                    let (doc, tp, te) = r.val.doc_and_tok();
+                    let n = <$prim_i>::json_deserialize(r)?;
+                    <$nz_i>::new(n).ok_or_else(|| {
+                        CodecError::at_tok(doc, tp, te, "expected non-zero signed integer")
+                    })
+                }
+            }
+            impl JsonMapKeyEncode for $nz_i {
+                #[inline(always)]
+                fn encode_map_key<const PRETTY: bool>(
+                    &self,
+                    w: &mut CodecWriter<'_, PRETTY>,
+                ) -> Result<(), CodecError> {
+                    self.get().encode_map_key(w)
+                }
+            }
+            impl<'de> JsonMapKey<'de> for $nz_i {
+                #[inline]
+                fn decode_map_key(decoded: MapKeyStr<'de, '_>) -> Result<Self, CodecError> {
+                    let n = <$prim_i>::decode_map_key(decoded)?;
+                    <$nz_i>::new(n)
+                        .ok_or_else(|| CodecError::msg_static("zero is not valid for NonZero map key"))
+                }
+            }
+        )*
+    };
+}
+
+impl_nonzero_int!(
+    uint:
+        core::num::NonZeroU8 => u8,
+        core::num::NonZeroU16 => u16,
+        core::num::NonZeroU32 => u32,
+        core::num::NonZeroU64 => u64,
+        core::num::NonZeroU128 => u128,
+        core::num::NonZeroUsize => usize ;
+    sint:
+        core::num::NonZeroI8 => i8,
+        core::num::NonZeroI16 => i16,
+        core::num::NonZeroI32 => i32,
+        core::num::NonZeroI64 => i64,
+        core::num::NonZeroI128 => i128,
+        core::num::NonZeroIsize => isize
+);
+
+impl JsonSerialize for core::time::Duration {
+    const MIN_JSON_BYTES: usize = 20;
+    #[inline]
+    fn json_serialize<const PRETTY: bool>(
+        &self,
+        w: &mut CodecWriter<'_, PRETTY>,
+    ) -> Result<(), CodecError> {
+        w.__struct_field_first(b"{\"secs\":", b"\"secs\": ");
+        w.write_u64(self.as_secs());
+        w.__struct_field_next(b",\"nanos\":", b"\"nanos\": ");
+        w.write_u64(u64::from(self.subsec_nanos()));
+        w.__struct_end();
+        Ok(())
+    }
+}
+
+impl<'de> JsonDeserialize<'de> for core::time::Duration {
+    #[inline]
+    fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+        let (doc, start_tp, te) = r.val.doc_and_tok();
+        let (mut obj, scratch) = r.__begin_object()?;
+        let mut secs: Option<u64> = None;
+        let mut nanos: Option<u32> = None;
+        'fast: {
+            secs = match obj.__try_first(b"\"secs\":") {
+                Some(v) => Some(
+                    v.__with_scratch(&mut *scratch)
+                        .read_u64()
+                        .map_err(|e| e.with_field("secs"))?,
+                ),
+                None => break 'fast,
+            };
+            nanos = match obj.__try_next(b"\"nanos\":") {
+                Some(v) => Some(
+                    u32::json_deserialize(v.__with_scratch(&mut *scratch))
+                        .map_err(|e| e.with_field("nanos"))?,
+                ),
+                None => break 'fast,
+            };
+            if obj.__try_close() {
+                let ns = nanos.unwrap();
+                if ns >= 1_000_000_000 {
+                    return Err(CodecError::at_tok(
+                        doc,
+                        start_tp,
+                        te,
+                        "Duration nanos must be < 1_000_000_000",
+                    )
+                    .with_field("nanos"));
+                }
+                return Ok(core::time::Duration::new(secs.unwrap(), ns));
+            }
+        }
+        let mut kb = Vec::new();
+        while let Some((k, v)) = obj.__next_field(&mut kb)? {
+            match k {
+                "secs" => {
+                    secs = Some(
+                        v.__with_scratch(&mut *scratch)
+                            .read_u64()
+                            .map_err(|e| e.with_field("secs"))?,
+                    )
+                }
+                "nanos" => {
+                    nanos = Some(
+                        u32::json_deserialize(v.__with_scratch(&mut *scratch))
+                            .map_err(|e| e.with_field("nanos"))?,
+                    )
+                }
+                _ => v.skip(),
+            }
+        }
+        let s = secs.ok_or_else(|| CodecError::missing_field("secs"))?;
+        let ns = nanos.ok_or_else(|| CodecError::missing_field("nanos"))?;
+        if ns >= 1_000_000_000 {
+            return Err(CodecError::at_tok(
+                doc,
+                start_tp,
+                te,
+                "Duration nanos must be < 1_000_000_000",
+            )
+            .with_field("nanos"));
+        }
+        Ok(core::time::Duration::new(s, ns))
+    }
+}
+
+fn write_tape_val_to_codec<const PRETTY: bool>(
+    val: crate::tape::TapeValue<'_, '_>,
+    w: &mut CodecWriter<'_, PRETTY>,
+) -> Result<(), CodecError> {
+    use crate::tape::TapeNode;
+    match val.node() {
+        TapeNode::Null => w.write_null(),
+        TapeNode::Bool(b) => w.write_bool(b),
+        TapeNode::I64(i) => w.write_i64(i),
+        TapeNode::U64(u) => w.write_u64(u),
+        TapeNode::F64(f) => w.write_f64(f)?,
+        TapeNode::StrBorrowed { .. } | TapeNode::StrOwned { .. } => {
+            w.write_str(val.as_str().unwrap_or(""));
+        }
+        TapeNode::Array { .. } => {
+            let mut it = val.array_iter();
+            let Some(first) = it.next() else {
+                w.raw.write_bytes_short(b"[]");
+                return Ok(());
+            };
+            w.__tuple_open();
+            write_tape_val_to_codec(first, w)?;
+            for elem in it {
+                w.__tuple_sep();
+                write_tape_val_to_codec(elem, w)?;
+            }
+            w.__tuple_close();
+        }
+        TapeNode::Object { .. } => {
+            let mut it = val.object_iter();
+            let Some((k0, v0)) = it.next() else {
+                w.__struct_empty();
+                return Ok(());
+            };
+            w.raw.write_byte(b'{');
+            if PRETTY {
+                w.depth += 1;
+                write_comma_nl_indent(&mut w.raw, false, w.depth);
+            }
+            w.write_dynamic_key(k0);
+            if PRETTY {
+                w.raw.write_byte(b' ');
+            }
+            write_tape_val_to_codec(v0, w)?;
+            for (k, v) in it {
+                if PRETTY {
+                    write_comma_nl_indent(&mut w.raw, true, w.depth);
+                } else {
+                    w.raw.write_byte(b',');
+                }
+                w.write_dynamic_key(k);
+                if PRETTY {
+                    w.raw.write_byte(b' ');
+                }
+                write_tape_val_to_codec(v, w)?;
+            }
+            w.__struct_end();
+        }
+    }
+    Ok(())
+}
+
+impl JsonSerialize for crate::tape::TapeValue<'_, '_> {
+    #[inline]
+    fn json_serialize<const PRETTY: bool>(
+        &self,
+        w: &mut CodecWriter<'_, PRETTY>,
+    ) -> Result<(), CodecError> {
+        write_tape_val_to_codec(*self, w)
+    }
+}
+
+impl JsonSerialize for crate::tape::Tape<'_> {
+    #[inline]
+    fn json_serialize<const PRETTY: bool>(
+        &self,
+        w: &mut CodecWriter<'_, PRETTY>,
+    ) -> Result<(), CodecError> {
+        write_tape_val_to_codec(self.root(), w)
+    }
+}
+
+impl<'de> JsonDeserialize<'de> for crate::tape::Tape<'de> {
+    #[inline]
+    fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+        let raw = r.read_raw_json()?;
+        crate::tape::parse_tape(raw).map_err(CodecError::from)
+    }
+}
+
+fn write_flat_val_to_codec<const PRETTY: bool>(
+    val: crate::tape::FlatValue,
+    arena: &crate::tape::FlatArena,
+    w: &mut CodecWriter<'_, PRETTY>,
+) -> Result<(), CodecError> {
+    use crate::tape::FlatValue;
+    match val {
+        FlatValue::Null => w.write_null(),
+        FlatValue::Bool(b) => w.write_bool(b),
+        FlatValue::I64(i) => w.write_i64(i),
+        FlatValue::U64(u) => w.write_u64(u),
+        FlatValue::F64(f) => w.write_f64(f)?,
+        FlatValue::String(idx) => w.write_str(arena.get_string(idx)),
+        FlatValue::Array(idx) => {
+            let items = arena.get_array(idx);
+            let Some((&first, rest)) = items.split_first() else {
+                w.raw.write_bytes_short(b"[]");
+                return Ok(());
+            };
+            w.__tuple_open();
+            write_flat_val_to_codec(first, arena, w)?;
+            for &elem in rest {
+                w.__tuple_sep();
+                write_flat_val_to_codec(elem, arena, w)?;
+            }
+            w.__tuple_close();
+        }
+        FlatValue::Object(idx) => {
+            let mut it = arena.object_iter(idx);
+            let Some((k0, v0)) = it.next() else {
+                w.__struct_empty();
+                return Ok(());
+            };
+            w.raw.write_byte(b'{');
+            if PRETTY {
+                w.depth += 1;
+                write_comma_nl_indent(&mut w.raw, false, w.depth);
+            }
+            w.write_dynamic_key(k0);
+            if PRETTY {
+                w.raw.write_byte(b' ');
+            }
+            write_flat_val_to_codec(v0, arena, w)?;
+            for (k, v) in it {
+                if PRETTY {
+                    write_comma_nl_indent(&mut w.raw, true, w.depth);
+                } else {
+                    w.raw.write_byte(b',');
+                }
+                w.write_dynamic_key(k);
+                if PRETTY {
+                    w.raw.write_byte(b' ');
+                }
+                write_flat_val_to_codec(v, arena, w)?;
+            }
+            w.__struct_end();
+        }
+    }
+    Ok(())
+}
+
+impl JsonSerialize for crate::tape::FlatArena {
+    #[inline]
+    fn json_serialize<const PRETTY: bool>(
+        &self,
+        w: &mut CodecWriter<'_, PRETTY>,
+    ) -> Result<(), CodecError> {
+        write_flat_val_to_codec(self.root(), self, w)
+    }
+}
+
+impl<'de> JsonDeserialize<'de> for crate::tape::FlatArena {
+    #[inline]
+    fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+        let raw = r.read_raw_json()?;
+        crate::tape::parse_flat(raw).map_err(CodecError::from)
+    }
+}
+
+#[cfg(feature = "dom")]
+fn write_arena_val_to_codec<const PRETTY: bool>(
+    val: crate::value::Value,
+    arena: &crate::value::Arena,
+    w: &mut CodecWriter<'_, PRETTY>,
+) -> Result<(), CodecError> {
+    use crate::value::Value;
+    match val {
+        Value::Null => w.write_null(),
+        Value::Bool(b) => w.write_bool(b),
+        Value::I64(i) => w.write_i64(i),
+        Value::U64(u) => w.write_u64(u),
+        Value::F64(f) => w.write_f64(f)?,
+        Value::String(idx) => w.write_str(arena.get_string(idx)),
+        Value::Array(idx) => {
+            let items = arena.get_array(idx);
+            let Some((&first, rest)) = items.split_first() else {
+                w.raw.write_bytes_short(b"[]");
+                return Ok(());
+            };
+            w.__tuple_open();
+            write_arena_val_to_codec(first, arena, w)?;
+            for &elem in rest {
+                w.__tuple_sep();
+                write_arena_val_to_codec(elem, arena, w)?;
+            }
+            w.__tuple_close();
+        }
+        Value::Object(idx) => {
+            let (ks, vs) = arena.object_entries(idx);
+            if ks.is_empty() {
+                w.__struct_empty();
+                return Ok(());
+            }
+            w.raw.write_byte(b'{');
+            if PRETTY {
+                w.depth += 1;
+                write_comma_nl_indent(&mut w.raw, false, w.depth);
+            }
+            w.write_dynamic_key(arena.get_string(ks[0] as usize));
+            if PRETTY {
+                w.raw.write_byte(b' ');
+            }
+            write_arena_val_to_codec(vs[0], arena, w)?;
+            for i in 1..ks.len() {
+                if PRETTY {
+                    write_comma_nl_indent(&mut w.raw, true, w.depth);
+                } else {
+                    w.raw.write_byte(b',');
+                }
+                w.write_dynamic_key(arena.get_string(ks[i] as usize));
+                if PRETTY {
+                    w.raw.write_byte(b' ');
+                }
+                write_arena_val_to_codec(vs[i], arena, w)?;
+            }
+            w.__struct_end();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dom")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dom")))]
+impl JsonSerialize for crate::value::Arena {
+    #[inline]
+    fn json_serialize<const PRETTY: bool>(
+        &self,
+        w: &mut CodecWriter<'_, PRETTY>,
+    ) -> Result<(), CodecError> {
+        write_arena_val_to_codec(self.root(), self, w)
+    }
+}
+
+#[cfg(feature = "dom")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dom")))]
+impl<'de> JsonDeserialize<'de> for crate::value::Arena {
+    #[inline]
+    fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
+        let raw = r.read_raw_json()?;
+        crate::parser::parse(raw).map_err(CodecError::from)
     }
 }
 
@@ -2098,15 +3167,27 @@ impl<'de, T: JsonDeserialize<'de>, const N: usize> JsonDeserialize<'de> for [T; 
             init: 0,
         };
         while guard.init < N {
+            let (doc, tp, te) = arr.doc_and_tok();
+            let idx = guard.init;
             let elem = arr.next_value()?.ok_or_else(|| {
-                CodecError::msg_static("fewer elements in JSON array than fixed array length")
+                CodecError::at_tok(
+                    doc,
+                    tp,
+                    te,
+                    "fewer elements in JSON array than fixed array length",
+                )
             })?;
-            let item = T::json_deserialize(CodecReader::new(elem, scratch))?;
-            guard.slots[guard.init].write(item);
-            guard.init += 1;
+            let item = T::json_deserialize(CodecReader::new(elem, scratch))
+                .map_err(|e| e.with_index(idx))?;
+            guard.slots[idx].write(item);
+            guard.init = idx + 1;
         }
+        let (doc, tp, te) = arr.doc_and_tok();
         if arr.next_value()?.is_some() {
-            return Err(CodecError::msg_static(
+            return Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
                 "trailing elements in fixed-length JSON array",
             ));
         }
@@ -2119,8 +3200,11 @@ impl<'de, T: JsonDeserialize<'de>, const N: usize> JsonDeserialize<'de> for [T; 
     fn json_deserialize_vec(r: CodecReader<'_, 'de, '_, '_>) -> Result<Vec<Self>, CodecError> {
         if N == 2 && T::__from_f64(0.0).is_some() {
             let (val, _) = r.into_parts();
+            let (doc, tp, te) = val.doc_and_tok();
             let mut arr = val.array()?;
             let mut out: Vec<Self> = Vec::with_capacity(16);
+            let mut overflow_idx: Option<usize> = None;
+            let mut idx = 0usize;
             arr.for_each_f64_pair(|x, y| {
                 if let (Some(a), Some(b)) = (T::__from_f64(x), T::__from_f64(y)) {
                     let mut pair: [MaybeUninit<T>; N] = [const { MaybeUninit::uninit() }; N];
@@ -2130,16 +3214,31 @@ impl<'de, T: JsonDeserialize<'de>, const N: usize> JsonDeserialize<'de> for [T; 
                     let elem =
                         unsafe { (&pair as *const [MaybeUninit<T>; N] as *const [T; N]).read() };
                     fast_push(&mut out, elem);
+                } else if overflow_idx.is_none() {
+                    overflow_idx = Some(idx);
                 }
+                idx += 1;
             })?;
+            if let Some(bad_i) = overflow_idx {
+                return Err(CodecError::at_tok(
+                    doc,
+                    tp,
+                    te,
+                    "floating-point number out of target range",
+                )
+                .with_index(bad_i));
+            }
             return Ok(out);
         }
         let (val, scratch) = r.into_parts();
         let mut arr = val.array()?;
         let mut out = Vec::new();
+        let mut idx = 0usize;
         while let Some(elem) = arr.next_value()? {
-            let v = Self::json_deserialize(CodecReader::new(elem, scratch))?;
+            let v = Self::json_deserialize(CodecReader::new(elem, scratch))
+                .map_err(|e| e.with_index(idx))?;
             fast_push(&mut out, v);
+            idx += 1;
         }
         Ok(out)
     }
@@ -2149,11 +3248,13 @@ impl<'de, T: JsonDeserialize<'de>, const N: usize> JsonDeserialize<'de> for [T; 
 fn next_tuple_elem<'c, 'de, 's, 'b, T: JsonDeserialize<'de>>(
     arr: &mut ArrayCursor<'c, 'de, 's>,
     scratch: &'b mut Vec<u8>,
+    idx: usize,
 ) -> Result<T, CodecError> {
-    let elem = arr
-        .next_value()?
-        .ok_or_else(|| CodecError::msg_static("fewer elements in JSON array than tuple arity"))?;
-    T::json_deserialize(CodecReader::new(elem, scratch))
+    let (doc, tp, te) = arr.doc_and_tok();
+    let elem = arr.next_value()?.ok_or_else(|| {
+        CodecError::at_tok(doc, tp, te, "fewer elements in JSON array than tuple arity")
+    })?;
+    T::json_deserialize(CodecReader::new(elem, scratch)).map_err(|e| e.with_index(idx))
 }
 
 impl<T0: JsonSerialize, T1: JsonSerialize> JsonSerialize for (T0, T1) {
@@ -2247,10 +3348,14 @@ impl<'de, T0: JsonDeserialize<'de>, T1: JsonDeserialize<'de>> JsonDeserialize<'d
     fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
         let (val, scratch) = r.into_parts();
         let mut arr = val.array()?;
-        let v0 = next_tuple_elem::<T0>(&mut arr, scratch)?;
-        let v1 = next_tuple_elem::<T1>(&mut arr, scratch)?;
+        let v0 = next_tuple_elem::<T0>(&mut arr, scratch, 0)?;
+        let v1 = next_tuple_elem::<T1>(&mut arr, scratch, 1)?;
+        let (doc, tp, te) = arr.doc_and_tok();
         if arr.next_value()?.is_some() {
-            return Err(CodecError::msg_static(
+            return Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
                 "trailing elements in JSON tuple array",
             ));
         }
@@ -2261,21 +3366,39 @@ impl<'de, T0: JsonDeserialize<'de>, T1: JsonDeserialize<'de>> JsonDeserialize<'d
     fn json_deserialize_vec(r: CodecReader<'_, 'de, '_, '_>) -> Result<Vec<Self>, CodecError> {
         if T0::__from_f64(0.0).is_some() && T1::__from_f64(0.0).is_some() {
             let (val, _) = r.into_parts();
+            let (doc, tp, te) = val.doc_and_tok();
             let mut arr = val.array()?;
             let mut out = Vec::with_capacity(16);
+            let mut overflow_idx: Option<usize> = None;
+            let mut idx = 0usize;
             arr.for_each_f64_pair(|x, y| {
                 if let (Some(a), Some(b)) = (T0::__from_f64(x), T1::__from_f64(y)) {
                     fast_push(&mut out, (a, b));
+                } else if overflow_idx.is_none() {
+                    overflow_idx = Some(idx);
                 }
+                idx += 1;
             })?;
+            if let Some(bad_i) = overflow_idx {
+                return Err(CodecError::at_tok(
+                    doc,
+                    tp,
+                    te,
+                    "floating-point number out of target range",
+                )
+                .with_index(bad_i));
+            }
             return Ok(out);
         }
         let (val, scratch) = r.into_parts();
         let mut arr = val.array()?;
         let mut out = Vec::new();
+        let mut idx = 0usize;
         while let Some(elem) = arr.next_value()? {
-            let v = Self::json_deserialize(CodecReader::new(elem, scratch))?;
+            let v = Self::json_deserialize(CodecReader::new(elem, scratch))
+                .map_err(|e| e.with_index(idx))?;
             fast_push(&mut out, v);
+            idx += 1;
         }
         Ok(out)
     }
@@ -2300,9 +3423,13 @@ impl<'de, T0: JsonDeserialize<'de>> JsonDeserialize<'de> for (T0,) {
     fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
         let (val, scratch) = r.into_parts();
         let mut arr = val.array()?;
-        let v0 = next_tuple_elem::<T0>(&mut arr, scratch)?;
+        let v0 = next_tuple_elem::<T0>(&mut arr, scratch, 0)?;
+        let (doc, tp, te) = arr.doc_and_tok();
         if arr.next_value()?.is_some() {
-            return Err(CodecError::msg_static(
+            return Err(CodecError::at_tok(
+                doc,
+                tp,
+                te,
                 "trailing elements in JSON tuple array",
             ));
         }
@@ -2343,10 +3470,11 @@ macro_rules! impl_tuple {
                 fn json_deserialize(r: CodecReader<'_, 'de, '_, '_>) -> Result<Self, CodecError> {
                     let (val, scratch) = r.into_parts();
                     let mut arr = val.array()?;
-                    let v0 = next_tuple_elem::<$t0>(&mut arr, scratch)?;
-                    $(let $t = next_tuple_elem::<$t>(&mut arr, scratch)?;)+
+                    let v0 = next_tuple_elem::<$t0>(&mut arr, scratch, $i0)?;
+                    $(let $t = next_tuple_elem::<$t>(&mut arr, scratch, $i)?;)+
+                    let (doc, tp, te) = arr.doc_and_tok();
                     if arr.next_value()?.is_some() {
-                        return Err(CodecError::msg_static("trailing elements in JSON tuple array"));
+                        return Err(CodecError::at_tok(doc, tp, te, "trailing elements in JSON tuple array"));
                     }
                     Ok((v0 $(, $t)+))
                 }
@@ -2610,7 +3738,10 @@ impl<'de, K: JsonMapKey<'de> + Ord, V: JsonDeserialize<'de>> JsonDeserialize<'de
                 DecodedStr::Unescaped(s) => MapKeyStr::Unescaped(s),
             };
             let k = K::decode_map_key(mk)?;
-            let v = V::json_deserialize(CodecReader::new(fval, scratch))?;
+            let v = match V::json_deserialize(CodecReader::new(fval, scratch)) {
+                Ok(v) => v,
+                Err(e) => return Err(e.with_field(mk.as_str())),
+            };
             map.insert(k, v);
         }
         Ok(map)
@@ -2684,7 +3815,10 @@ where
                 DecodedStr::Unescaped(s) => MapKeyStr::Unescaped(s),
             };
             let k = K::decode_map_key(mk)?;
-            let v = V::json_deserialize(CodecReader::new(fval, scratch))?;
+            let v = match V::json_deserialize(CodecReader::new(fval, scratch)) {
+                Ok(v) => v,
+                Err(e) => return Err(e.with_field(mk.as_str())),
+            };
             map.insert(k, v);
         }
         Ok(map)
@@ -2730,266 +3864,1319 @@ where
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __impl_derive_json {
-    (@impl [$lt:lifetime] [$de:lifetime] $Name:ident {}) => {
-        impl<$lt> $crate::codec::JsonSerialize for $Name<$lt> {
-            const MIN_JSON_BYTES: usize = 2;
-            #[inline(always)]
-            fn json_serialize<const PRETTY: bool>(
-                &self,
-                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
-            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
-                w.__struct_empty();
-                ::core::result::Result::Ok(())
-            }
-        }
-        impl<$lt> $crate::codec::JsonDeserialize<$lt> for $Name<$lt> {
-            #[inline(always)]
-            fn json_deserialize(
-                r: $crate::codec::CodecReader<'_, $lt, '_, '_>,
-            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
-                let (mut __obj, _) = r.__begin_object()?;
-                if !__obj.__try_close() {
-                    let mut __kb = $crate::codec::__new_vec();
-                    while let ::core::option::Option::Some((_, __v)) = __obj.__next_field(&mut __kb)? {
-                        __v.skip();
-                    }
-                }
-                ::core::result::Result::Ok($Name {})
-            }
+    // ── Trait impl header helpers (unifies 0-generic, lifetime, type-generic, and lifetime+type-generic) ──
+    (@emit_ser [] $Name:ident [] { $($body:tt)* }) => {
+        impl $crate::codec::JsonSerialize for $Name { $($body)* }
+    };
+    (@emit_ser [$($ig:tt)+] $Name:ident [$($ta:tt)*] { $($body:tt)* }) => {
+        impl<$($ig)+> $crate::codec::JsonSerialize for $Name $($ta)* { $($body)* }
+    };
+    (@emit_de [$($dg:tt)+] [$de:lifetime] $Name:ident [$($ta:tt)*] { $($body:tt)* }) => {
+        impl<$($dg)+> $crate::codec::JsonDeserialize<$de> for $Name $($ta)* { $($body)* }
+    };
+
+    // ── Field value helpers by serialization / missing mode ──
+    (@field_min_bytes [always] $ty:ty, [$($wire:tt)+]) => {
+        4 + ($($wire)+).len() + <$ty as $crate::codec::JsonSerialize>::MIN_JSON_BYTES
+    };
+    (@field_min_bytes $cond:tt $ty:ty, [$($wire:tt)+]) => { 0 };
+
+    (@field_hint [always] $self:ident . $f:ident : $ty:ty, [$($wire:tt)+]) => {
+        4 + ($($wire)+).len() + $crate::codec::JsonSerialize::byte_hint(&$self.$f)
+    };
+    (@field_hint [skip_none] $self:ident . $f:ident : $ty:ty, [$($wire:tt)+]) => {
+        if ::core::option::Option::is_none(&$self.$f) {
+            0
+        } else {
+            4 + ($($wire)+).len() + $crate::codec::JsonSerialize::byte_hint(&$self.$f)
         }
     };
-    (@impl [] [$de:lifetime] $Name:ident {}) => {
-        impl $crate::codec::JsonSerialize for $Name {
-            const MIN_JSON_BYTES: usize = 2;
-            #[inline(always)]
-            fn json_serialize<const PRETTY: bool>(
-                &self,
-                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
-            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
-                w.__struct_empty();
-                ::core::result::Result::Ok(())
-            }
-        }
-        impl<$de> $crate::codec::JsonDeserialize<$de> for $Name {
-            #[inline(always)]
-            fn json_deserialize(
-                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
-            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
-                let (mut __obj, _) = r.__begin_object()?;
-                if !__obj.__try_close() {
-                    let mut __kb = $crate::codec::__new_vec();
-                    while let ::core::option::Option::Some((_, __v)) = __obj.__next_field(&mut __kb)? {
-                        __v.skip();
-                    }
-                }
-                ::core::result::Result::Ok($Name {})
-            }
+    (@field_hint [skip_if($pred:path)] $self:ident . $f:ident : $ty:ty, [$($wire:tt)+]) => {
+        if ($pred)(&$self.$f) {
+            0
+        } else {
+            4 + ($($wire)+).len() + $crate::codec::JsonSerialize::byte_hint(&$self.$f)
         }
     };
-    (@impl [$lt:lifetime] [$de:lifetime] $Name:ident {
-        $(#[$fm0:meta])* $fv0:vis $f0:ident : $t0:ty
-        $(, $(#[$fm:meta])* $fv:vis $f:ident : $t:ty)* $(,)?
-    }) => {
-        impl<$lt> $crate::codec::JsonSerialize for $Name<$lt> {
-            const MIN_JSON_BYTES: usize = 2
-                + 4 + ::core::stringify!($f0).len() + <$t0 as $crate::codec::JsonSerialize>::MIN_JSON_BYTES
-                $(+ 4 + ::core::stringify!($f).len() + <$t as $crate::codec::JsonSerialize>::MIN_JSON_BYTES)*;
+    (@field_hint [skip_all] $self:ident . $f:ident : $ty:ty, [$($wire:tt)+]) => { 0 };
 
-            #[inline(always)]
-            fn byte_hint(&self) -> usize {
-                2 + 4 + ::core::stringify!($f0).len() + $crate::codec::JsonSerialize::byte_hint(&self.$f0)
-                $(+ 4 + ::core::stringify!($f).len() + $crate::codec::JsonSerialize::byte_hint(&self.$f))*
-            }
-
-            #[inline(always)]
-            fn json_serialize<const PRETTY: bool>(
-                &self,
-                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
-            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
-                w.__struct_field_first(
-                    ::core::concat!("{\"", ::core::stringify!($f0), "\":").as_bytes(),
-                    ::core::concat!("\"", ::core::stringify!($f0), "\": ").as_bytes(),
-                );
-                <$t0 as $crate::codec::JsonSerialize>::json_serialize(&self.$f0, w)?;
-                $(
-                    w.__struct_field_next(
-                        ::core::concat!(",\"", ::core::stringify!($f), "\":").as_bytes(),
-                        ::core::concat!("\"", ::core::stringify!($f), "\": ").as_bytes(),
-                    );
-                    <$t as $crate::codec::JsonSerialize>::json_serialize(&self.$f, w)?;
-                )*
-                w.__struct_end();
-                ::core::result::Result::Ok(())
-            }
+    (@ser_cond_field [always] $val_ref:expr, [$($wire:tt)+], $w:ident, $wrote:ident) => {{
+        if !$wrote {
+            $wrote = true;
+            $w.__struct_field_first(
+                ::core::concat!("{\"", $($wire)+, "\":").as_bytes(),
+                ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+            );
+        } else {
+            $w.__struct_field_next(
+                ::core::concat!(",\"", $($wire)+, "\":").as_bytes(),
+                ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+            );
         }
-
-        impl<$lt> $crate::codec::JsonDeserialize<$lt> for $Name<$lt> {
-            #[inline(always)]
-            #[allow(non_snake_case)]
-            fn json_deserialize(
-                r: $crate::codec::CodecReader<'_, $lt, '_, '_>,
-            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
-                $crate::__impl_derive_json!(@de_body [$lt] $Name ($f0 : $t0 $(, $f : $t)*) r)
-            }
-        }
-    };
-    (@impl [] [$de:lifetime] $Name:ident {
-        $(#[$fm0:meta])* $fv0:vis $f0:ident : $t0:ty
-        $(, $(#[$fm:meta])* $fv:vis $f:ident : $t:ty)* $(,)?
-    }) => {
-        impl $crate::codec::JsonSerialize for $Name {
-            const MIN_JSON_BYTES: usize = 2
-                + 4 + ::core::stringify!($f0).len() + <$t0 as $crate::codec::JsonSerialize>::MIN_JSON_BYTES
-                $(+ 4 + ::core::stringify!($f).len() + <$t as $crate::codec::JsonSerialize>::MIN_JSON_BYTES)*;
-
-            #[inline(always)]
-            fn byte_hint(&self) -> usize {
-                2 + 4 + ::core::stringify!($f0).len() + $crate::codec::JsonSerialize::byte_hint(&self.$f0)
-                $(+ 4 + ::core::stringify!($f).len() + $crate::codec::JsonSerialize::byte_hint(&self.$f))*
-            }
-
-            #[inline(always)]
-            fn json_serialize<const PRETTY: bool>(
-                &self,
-                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
-            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
-                w.__struct_field_first(
-                    ::core::concat!("{\"", ::core::stringify!($f0), "\":").as_bytes(),
-                    ::core::concat!("\"", ::core::stringify!($f0), "\": ").as_bytes(),
-                );
-                <$t0 as $crate::codec::JsonSerialize>::json_serialize(&self.$f0, w)?;
-                $(
-                    w.__struct_field_next(
-                        ::core::concat!(",\"", ::core::stringify!($f), "\":").as_bytes(),
-                        ::core::concat!("\"", ::core::stringify!($f), "\": ").as_bytes(),
-                    );
-                    <$t as $crate::codec::JsonSerialize>::json_serialize(&self.$f, w)?;
-                )*
-                w.__struct_end();
-                ::core::result::Result::Ok(())
-            }
-        }
-
-        impl<$de> $crate::codec::JsonDeserialize<$de> for $Name {
-            #[inline(always)]
-            #[allow(non_snake_case)]
-            fn json_deserialize(
-                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
-            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
-                $crate::__impl_derive_json!(@de_body [$de] $Name ($f0 : $t0 $(, $f : $t)*) r)
-            }
-        }
-    };
-    (@de_body [$de:lifetime] $Name:ident ($f0:ident : $t0:ty $(, $f:ident : $t:ty)*) $r:ident) => {{
-        let (mut __obj, __scratch) = $r.__begin_object()?;
-        let mut $f0: ::core::option::Option<$t0> = ::core::option::Option::None;
-        $(let mut $f: ::core::option::Option<$t> = ::core::option::Option::None;)*
-        'fast: {
-            $f0 = match __obj.__try_first(::core::concat!("\"", ::core::stringify!($f0), "\":").as_bytes()) {
-                ::core::option::Option::Some(__v) => ::core::option::Option::Some(
-                    <$t0 as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
-                        __v.__with_scratch(&mut *__scratch),
-                    )?,
-                ),
-                ::core::option::Option::None => break 'fast,
-            };
-            $(
-                $f = match __obj.__try_next(::core::concat!("\"", ::core::stringify!($f), "\":").as_bytes()) {
-                    ::core::option::Option::Some(__v) => ::core::option::Option::Some(
-                        <$t as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
-                            __v.__with_scratch(&mut *__scratch),
-                        )?,
-                    ),
-                    ::core::option::Option::None => break 'fast,
-                };
-            )*
-            if __obj.__try_close() {
-                return ::core::result::Result::Ok($Name {
-                    $f0: match $f0 {
-                        ::core::option::Option::Some(__val) => __val,
-                        ::core::option::Option::None => ::core::unreachable!(),
-                    },
-                    $(
-                        $f: match $f {
-                            ::core::option::Option::Some(__val) => __val,
-                            ::core::option::Option::None => ::core::unreachable!(),
-                        },
-                    )*
-                });
-            }
-        }
-        let mut __kb = $crate::codec::__new_vec();
-        while let ::core::option::Option::Some((__k, __v)) = __obj.__next_field(&mut __kb)? {
-            match __k {
-                ::core::stringify!($f0) => {
-                    $f0 = ::core::option::Option::Some(
-                        <$t0 as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
-                            __v.__with_scratch(&mut *__scratch),
-                        )?,
-                    );
-                }
-                $(
-                    ::core::stringify!($f) => {
-                        $f = ::core::option::Option::Some(
-                            <$t as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
-                                __v.__with_scratch(&mut *__scratch),
-                            )?,
-                        );
-                    }
-                )*
-                _ => __v.skip(),
-            }
-        }
-        ::core::result::Result::Ok($Name {
-            $f0: match $f0 {
-                ::core::option::Option::Some(__val) => __val,
-                ::core::option::Option::None => {
-                    <$t0 as $crate::codec::JsonDeserialize<$de>>::json_missing(::core::stringify!($f0))?
-                }
-            },
-            $(
-                $f: match $f {
-                    ::core::option::Option::Some(__val) => __val,
-                    ::core::option::Option::None => {
-                        <$t as $crate::codec::JsonDeserialize<$de>>::json_missing(::core::stringify!($f))?
-                    }
-                },
-            )*
-        })
+        $crate::codec::JsonSerialize::json_serialize($val_ref, $w)?;
     }};
+    (@ser_cond_field [skip_none] $val_ref:expr, [$($wire:tt)+], $w:ident, $wrote:ident) => {{
+        if !::core::option::Option::is_none($val_ref) {
+            if !$wrote {
+                $wrote = true;
+                $w.__struct_field_first(
+                    ::core::concat!("{\"", $($wire)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+                );
+            } else {
+                $w.__struct_field_next(
+                    ::core::concat!(",\"", $($wire)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+                );
+            }
+            $crate::codec::JsonSerialize::json_serialize($val_ref, $w)?;
+        }
+    }};
+    (@ser_cond_field [skip_if($pred:path)] $val_ref:expr, [$($wire:tt)+], $w:ident, $wrote:ident) => {{
+        if !($pred)($val_ref) {
+            if !$wrote {
+                $wrote = true;
+                $w.__struct_field_first(
+                    ::core::concat!("{\"", $($wire)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+                );
+            } else {
+                $w.__struct_field_next(
+                    ::core::concat!(",\"", $($wire)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+                );
+            }
+            $crate::codec::JsonSerialize::json_serialize($val_ref, $w)?;
+        }
+    }};
+    (@ser_cond_field [skip_all] $val_ref:expr, [$($wire:tt)+], $w:ident, $wrote:ident) => {};
+
+    // After tag has already opened `{` (`$wrote == true` unconditionally):
+    (@ser_after_tag [always] $val_ref:expr, [$($wire:tt)+], $w:ident) => {{
+        $w.__struct_field_next(
+            ::core::concat!(",\"", $($wire)+, "\":").as_bytes(),
+            ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+        );
+        $crate::codec::JsonSerialize::json_serialize($val_ref, $w)?;
+    }};
+    (@ser_after_tag [skip_none] $val_ref:expr, [$($wire:tt)+], $w:ident) => {{
+        if !::core::option::Option::is_none($val_ref) {
+            $w.__struct_field_next(
+                ::core::concat!(",\"", $($wire)+, "\":").as_bytes(),
+                ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+            );
+            $crate::codec::JsonSerialize::json_serialize($val_ref, $w)?;
+        }
+    }};
+    (@ser_after_tag [skip_if($pred:path)] $val_ref:expr, [$($wire:tt)+], $w:ident) => {{
+        if !($pred)($val_ref) {
+            $w.__struct_field_next(
+                ::core::concat!(",\"", $($wire)+, "\":").as_bytes(),
+                ::core::concat!("\"", $($wire)+, "\": ").as_bytes(),
+            );
+            $crate::codec::JsonSerialize::json_serialize($val_ref, $w)?;
+        }
+    }};
+    (@ser_after_tag [skip_all] $val_ref:expr, [$($wire:tt)+], $w:ident) => {};
+
+    (@de_slot_action [$de:lifetime] [skip_all] $slot:ident : $ty:ty, [$($wire:tt)+], $v:ident, $scratch:ident) => {{
+        $v.skip();
+    }};
+    (@de_slot_action [$de:lifetime] $ser_mode:tt $slot:ident : $ty:ty, [$($wire:tt)+], $v:ident, $scratch:ident) => {{
+        $slot = ::core::option::Option::Some(
+            <$ty as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
+                $v.__with_scratch(&mut *$scratch),
+            )
+            .map_err(|__e| __e.with_field($($wire)+))?,
+        );
+    }};
+
+    (@de_resolve_missing_res [$de:lifetime] [trait] $slot:ident : $ty:ty, [$($wire:tt)+]) => {
+        match $slot {
+            ::core::option::Option::Some(__val) => ::core::result::Result::Ok(__val),
+            ::core::option::Option::None => {
+                <$ty as $crate::codec::JsonDeserialize<$de>>::json_missing($($wire)+)
+            }
+        }
+    };
+    (@de_resolve_missing_res [$de:lifetime] [default] $slot:ident : $ty:ty, [$($wire:tt)+]) => {
+        ::core::result::Result::<$ty, $crate::codec::CodecError>::Ok(match $slot {
+            ::core::option::Option::Some(__val) => __val,
+            ::core::option::Option::None => ::core::default::Default::default(),
+        })
+    };
+    (@de_resolve_missing_res [$de:lifetime] [expr($def_expr:expr)] $slot:ident : $ty:ty, [$($wire:tt)+]) => {
+        ::core::result::Result::<$ty, $crate::codec::CodecError>::Ok(match $slot {
+            ::core::option::Option::Some(__val) => __val,
+            ::core::option::Option::None => { $def_expr },
+        })
+    };
+
+    // ── `#[json(...)]` field attribute TT-muncher ──
+    (@munch_field_jattr () -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $miss:tt $ser:tt { $($rem:tt)* })) => {
+        $crate::__impl_derive_json!(@munch_fields $ctx [$hc] $parsed $attrs $wire $als $miss $ser { $($rem)* });
+    };
+    (@munch_field_jattr (, $($jr:tt)*) -> $st:tt) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> $st);
+    };
+    (@munch_field_jattr (rename = $w:literal $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $old_w:tt $als:tt $miss:tt $ser:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [$hc] $parsed $attrs [$w] $als $miss $ser $rem));
+    };
+    (@munch_field_jattr (alias = $a:literal $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt [$($als:tt)*] $miss:tt $ser:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [$hc] $parsed $attrs $wire [$($als)* [$a]] $miss $ser $rem));
+    };
+    (@munch_field_jattr (default = $e:expr , $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $old_m:tt $ser:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [$hc] $parsed $attrs $wire $als [expr($e)] $ser $rem));
+    };
+    (@munch_field_jattr (default = $e:expr) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $old_m:tt $ser:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr () -> ($ctx [$hc] $parsed $attrs $wire $als [expr($e)] $ser $rem));
+    };
+    (@munch_field_jattr (default $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $old_m:tt $ser:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [$hc] $parsed $attrs $wire $als [default] $ser $rem));
+    };
+    (@munch_field_jattr (skip_serializing_if_none $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $miss:tt $old_s:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [true] $parsed $attrs $wire $als $miss [skip_none] $rem));
+    };
+    (@munch_field_jattr (skip_serializing_if = $p:path , $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $miss:tt $old_s:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [true] $parsed $attrs $wire $als $miss [skip_if($p)] $rem));
+    };
+    (@munch_field_jattr (skip_serializing_if = $p:path) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $miss:tt $old_s:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr () -> ($ctx [true] $parsed $attrs $wire $als $miss [skip_if($p)] $rem));
+    };
+    (@munch_field_jattr (skip $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt [trait] $old_s:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [true] $parsed $attrs $wire $als [default] [skip_all] $rem));
+    };
+    (@munch_field_jattr (skip $($jr:tt)*) -> ($ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $miss:tt $old_s:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($jr)*) -> ($ctx [true] $parsed $attrs $wire $als $miss [skip_all] $rem));
+    };
+
+    // ── Named-field list TT-muncher (strips `#[json(...)]` from emitted struct/variant items) ──
+    (@munch_fields $ctx:tt [$hc:ident] $parsed:tt $attrs:tt $wire:tt $als:tt $miss:tt $ser:tt {
+        #[json($($j:tt)*)] $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_field_jattr ($($j)*) -> ($ctx [$hc] $parsed $attrs $wire $als $miss $ser { $($rest)* }));
+    };
+    (@munch_fields $ctx:tt [$hc:ident] $parsed:tt [$(#[$ca:meta])*] $wire:tt $als:tt $miss:tt $ser:tt {
+        #[$m:meta] $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_fields $ctx [$hc] $parsed [$(#[$ca])* #[$m]] $wire $als $miss $ser { $($rest)* });
+    };
+    (@munch_fields $ctx:tt [$hc:ident] [$($parsed:tt)*] $attrs:tt [] $als:tt $miss:tt $ser:tt {
+        $fvis:vis $fname:ident : $fty:ty , $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_fields $ctx [$hc] [
+            $($parsed)*
+            { attrs: $attrs, vis: $fvis, name: $fname, ty: $fty, wire: [::core::stringify!($fname)], aliases: $als, miss: $miss, ser: $ser }
+        ] [] [] [] [trait] [always] { $($rest)* });
+    };
+    (@munch_fields $ctx:tt [$hc:ident] [$($parsed:tt)*] $attrs:tt [$w:literal] $als:tt $miss:tt $ser:tt {
+        $fvis:vis $fname:ident : $fty:ty , $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_fields $ctx [$hc] [
+            $($parsed)*
+            { attrs: $attrs, vis: $fvis, name: $fname, ty: $fty, wire: [$w], aliases: $als, miss: $miss, ser: $ser }
+        ] [] [] [] [trait] [always] { $($rest)* });
+    };
+    (@munch_fields $ctx:tt [$hc:ident] [$($parsed:tt)*] $attrs:tt [] $als:tt $miss:tt $ser:tt {
+        $fvis:vis $fname:ident : $fty:ty
+    }) => {
+        $crate::__impl_derive_json!(@finish_fields $ctx [$hc] [
+            $($parsed)*
+            { attrs: $attrs, vis: $fvis, name: $fname, ty: $fty, wire: [::core::stringify!($fname)], aliases: $als, miss: $miss, ser: $ser }
+        ]);
+    };
+    (@munch_fields $ctx:tt [$hc:ident] [$($parsed:tt)*] $attrs:tt [$w:literal] $als:tt $miss:tt $ser:tt {
+        $fvis:vis $fname:ident : $fty:ty
+    }) => {
+        $crate::__impl_derive_json!(@finish_fields $ctx [$hc] [
+            $($parsed)*
+            { attrs: $attrs, vis: $fvis, name: $fname, ty: $fty, wire: [$w], aliases: $als, miss: $miss, ser: $ser }
+        ]);
+    };
+    (@munch_fields $ctx:tt [$hc:ident] $parsed:tt [] [] [] [trait] [always] {}) => {
+        $crate::__impl_derive_json!(@finish_fields $ctx [$hc] $parsed);
+    };
+
+    // ── Finish named-field struct emission & trait generation ──
+    (@finish_fields (struct_def [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($decl_gen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt) [$hc:ident] [
+        $({ attrs: [$(#[$fa:meta])*], vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: $fw:tt, aliases: $fal:tt, miss: $fms:tt, ser: $fsr:tt })*
+    ]) => {
+        $(#[$smeta])*
+        $svis struct $Name $($decl_gen)* {
+            $(
+                $(#[$fa])*
+                $fv $fnm : $fty,
+            )*
+        }
+        $crate::__impl_derive_json!(@emit_named_struct_impls $Name $ig $dg $ta $delt [$hc] [
+            $({ name: $fnm, ty: $fty, wire: $fw, aliases: $fal, miss: $fms, ser: $fsr })*
+        ]);
+    };
+    (@finish_fields (struct_impl_only $Name:ident $ig:tt $dg:tt $ta:tt $delt:tt) [$hc:ident] [
+        $({ attrs: $fa:tt, vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: $fw:tt, aliases: $fal:tt, miss: $fms:tt, ser: $fsr:tt })*
+    ]) => {
+        $crate::__impl_derive_json!(@emit_named_struct_impls $Name $ig $dg $ta $delt [$hc] [
+            $({ name: $fnm, ty: $fty, wire: $fw, aliases: $fal, miss: $fms, ser: $fsr })*
+        ]);
+    };
+
+    // Empty named-field struct `{}`:
+    (@emit_named_struct_impls $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime] [$hc:ident] []) => {
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = 2;
+            #[inline(always)]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                w.__struct_empty();
+                ::core::result::Result::Ok(())
+            }
+        });
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline(always)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                let (mut __obj, _) = r.__begin_object()?;
+                if !__obj.__try_close() {
+                    let mut __kb = $crate::codec::__new_vec();
+                    while let ::core::option::Option::Some((_, __v)) = __obj.__next_field(&mut __kb)? {
+                        __v.skip();
+                    }
+                }
+                ::core::result::Result::Ok($Name {})
+            }
+        });
+    };
+
+    // Unconditional fast-path named-field struct (`$has_cond == false`):
+    (@emit_named_struct_impls $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime] [false] [
+        { name: $f0:ident, ty: $t0:ty, wire: [$($w0:tt)+], aliases: [$([$($al0:tt)+])*], miss: $m0:tt, ser: [always] }
+        $({ name: $f:ident, ty: $t:ty, wire: [$($w:tt)+], aliases: [$([$($al:tt)+])*], miss: $m:tt, ser: [always] })*
+    ]) => {
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = 2
+                + 4 + ($($w0)+).len() + <$t0 as $crate::codec::JsonSerialize>::MIN_JSON_BYTES
+                $(+ 4 + ($($w)+).len() + <$t as $crate::codec::JsonSerialize>::MIN_JSON_BYTES)*;
+
+            #[inline(always)]
+            fn byte_hint(&self) -> usize {
+                2 + 4 + ($($w0)+).len() + $crate::codec::JsonSerialize::byte_hint(&self.$f0)
+                $(+ 4 + ($($w)+).len() + $crate::codec::JsonSerialize::byte_hint(&self.$f))*
+            }
+
+            #[inline(always)]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                w.__struct_field_first(
+                    ::core::concat!("{\"", $($w0)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($w0)+, "\": ").as_bytes(),
+                );
+                <$t0 as $crate::codec::JsonSerialize>::json_serialize(&self.$f0, w)?;
+                $(
+                    w.__struct_field_next(
+                        ::core::concat!(",\"", $($w)+, "\":").as_bytes(),
+                        ::core::concat!("\"", $($w)+, "\": ").as_bytes(),
+                    );
+                    <$t as $crate::codec::JsonSerialize>::json_serialize(&self.$f, w)?;
+                )*
+                w.__struct_end();
+                ::core::result::Result::Ok(())
+            }
+        });
+
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline(always)]
+            #[allow(non_snake_case)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                let (mut __obj, __scratch) = r.__begin_object()?;
+                let mut $f0: ::core::option::Option<$t0> = ::core::option::Option::None;
+                $(let mut $f: ::core::option::Option<$t> = ::core::option::Option::None;)*
+                'fast: {
+                    $f0 = match __obj.__try_first(::core::concat!("\"", $($w0)+, "\":").as_bytes()) {
+                        ::core::option::Option::Some(__v) => ::core::option::Option::Some(
+                            <$t0 as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
+                                __v.__with_scratch(&mut *__scratch),
+                            )
+                            .map_err(|__e| __e.with_field($($w0)+))?,
+                        ),
+                        ::core::option::Option::None => break 'fast,
+                    };
+                    $(
+                        $f = match __obj.__try_next(::core::concat!("\"", $($w)+, "\":").as_bytes()) {
+                            ::core::option::Option::Some(__v) => ::core::option::Option::Some(
+                                <$t as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
+                                    __v.__with_scratch(&mut *__scratch),
+                                )
+                                .map_err(|__e| __e.with_field($($w)+))?,
+                            ),
+                            ::core::option::Option::None => break 'fast,
+                        };
+                    )*
+                    if __obj.__try_close() {
+                        return ::core::result::Result::Ok($Name {
+                            $f0: match $f0 {
+                                ::core::option::Option::Some(__val) => __val,
+                                ::core::option::Option::None => ::core::unreachable!(),
+                            },
+                            $(
+                                $f: match $f {
+                                    ::core::option::Option::Some(__val) => __val,
+                                    ::core::option::Option::None => ::core::unreachable!(),
+                                },
+                            )*
+                        });
+                    }
+                }
+                let mut __kb = $crate::codec::__new_vec();
+                while let ::core::option::Option::Some((__k, __v)) = __obj.__next_field(&mut __kb)? {
+                    match __k {
+                        $($w0)+ $(| $($al0)+)* => {
+                            $f0 = ::core::option::Option::Some(
+                                <$t0 as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
+                                    __v.__with_scratch(&mut *__scratch),
+                                )
+                                .map_err(|__e| __e.with_field($($w0)+))?,
+                            );
+                        }
+                        $(
+                            $($w)+ $(| $($al)+)* => {
+                                $f = ::core::option::Option::Some(
+                                    <$t as $crate::codec::JsonDeserialize<$de>>::json_deserialize(
+                                        __v.__with_scratch(&mut *__scratch),
+                                    )
+                                    .map_err(|__e| __e.with_field($($w)+))?,
+                                );
+                            }
+                        )*
+                        _ => __v.skip(),
+                    }
+                }
+                ::core::result::Result::Ok($Name {
+                    $f0: $crate::__impl_derive_json!(@de_resolve_missing_res [$de] $m0 $f0 : $t0, [$($w0)+])?,
+                    $(
+                        $f: $crate::__impl_derive_json!(@de_resolve_missing_res [$de] $m $f : $t, [$($w)+])?,
+                    )*
+                })
+            }
+        });
+    };
+
+    // Conditional named-field struct (`$has_cond == true`: supports `skip_serializing_if_none`, `skip_serializing_if`, `skip`):
+    (@emit_named_struct_impls $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime] [true] [
+        $({ name: $f:ident, ty: $t:ty, wire: [$($w:tt)+], aliases: [$([$($al:tt)+])*], miss: $m:tt, ser: $s:tt })+
+    ]) => {
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = 2
+                $(+ $crate::__impl_derive_json!(@field_min_bytes $s $t, [$($w)+]))+;
+
+            #[inline]
+            fn byte_hint(&self) -> usize {
+                2 $(+ $crate::__impl_derive_json!(@field_hint $s self . $f : $t, [$($w)+]))+
+            }
+
+            #[inline]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                let mut __wrote = false;
+                $(
+                    $crate::__impl_derive_json!(@ser_cond_field $s &self.$f, [$($w)+], w, __wrote);
+                )+
+                if __wrote {
+                    w.__struct_end();
+                } else {
+                    w.__struct_empty();
+                }
+                ::core::result::Result::Ok(())
+            }
+        });
+
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline]
+            #[allow(non_snake_case, unused_mut)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                let (mut __obj, __scratch) = r.__begin_object()?;
+                $(let mut $f: ::core::option::Option<$t> = ::core::option::Option::None;)+
+                let mut __kb = $crate::codec::__new_vec();
+                while let ::core::option::Option::Some((__k, __v)) = __obj.__next_field(&mut __kb)? {
+                    match __k {
+                        $(
+                            $($w)+ $(| $($al)+)* => {
+                                $crate::__impl_derive_json!(@de_slot_action [$de] $s $f : $t, [$($w)+], __v, __scratch);
+                            }
+                        )+
+                        _ => __v.skip(),
+                    }
+                }
+                ::core::result::Result::Ok($Name {
+                    $(
+                        $f: $crate::__impl_derive_json!(@de_resolve_missing_res [$de] $m $f : $t, [$($w)+])?,
+                    )+
+                })
+            }
+        });
+    };
+
+    // ── Unit, Newtype, and Tuple Struct trait emitters ──
+    (@emit_unit_struct $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime]) => {
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = 4;
+            #[inline(always)]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                w.write_null();
+                ::core::result::Result::Ok(())
+            }
+        });
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline(always)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                r.read_null()?;
+                ::core::result::Result::Ok($Name)
+            }
+        });
+    };
+
+    (@emit_newtype_struct $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime] $t0:ty) => {
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = <$t0 as $crate::codec::JsonSerialize>::MIN_JSON_BYTES;
+            #[inline(always)]
+            fn byte_hint(&self) -> usize {
+                $crate::codec::JsonSerialize::byte_hint(&self.0)
+            }
+            #[inline(always)]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                <$t0 as $crate::codec::JsonSerialize>::json_serialize(&self.0, w)
+            }
+        });
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline(always)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                <$t0 as $crate::codec::JsonDeserialize<$de>>::json_deserialize(r).map($Name)
+            }
+        });
+    };
+
+    (@emit_tuple_struct $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime] [ $($idx:tt : $ty:ty),+ ]) => {
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = <($($ty,)+) as $crate::codec::JsonSerialize>::MIN_JSON_BYTES;
+            #[inline(always)]
+            fn byte_hint(&self) -> usize {
+                $crate::codec::JsonSerialize::byte_hint(&($(&self.$idx,)+))
+            }
+            #[inline(always)]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                $crate::codec::JsonSerialize::json_serialize(&($(&self.$idx,)+), w)
+            }
+        });
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline(always)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                let __tup = <($($ty,)+) as $crate::codec::JsonDeserialize<$de>>::json_deserialize(r)?;
+                ::core::result::Result::Ok($Name($(__tup.$idx),+))
+            }
+        });
+    };
+
+    (@dispatch_tuple_elems [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($dgen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt (
+        $(#[$a0:meta])* $v0:vis $t0:ty $(,)?
+    )) => {
+        $(#[$smeta])*
+        $svis struct $Name $($dgen)* ( $(#[$a0])* $v0 $t0 );
+        $crate::__impl_derive_json!(@emit_newtype_struct $Name $ig $dg $ta $delt $t0);
+    };
+    (@dispatch_tuple_elems [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($dgen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt (
+        $(#[$a0:meta])* $v0:vis $t0:ty, $(#[$a1:meta])* $v1:vis $t1:ty $(,)?
+    )) => {
+        $(#[$smeta])*
+        $svis struct $Name $($dgen)* ( $(#[$a0])* $v0 $t0, $(#[$a1])* $v1 $t1 );
+        $crate::__impl_derive_json!(@emit_tuple_struct $Name $ig $dg $ta $delt [0: $t0, 1: $t1]);
+    };
+    (@dispatch_tuple_elems [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($dgen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt (
+        $(#[$a0:meta])* $v0:vis $t0:ty, $(#[$a1:meta])* $v1:vis $t1:ty, $(#[$a2:meta])* $v2:vis $t2:ty $(,)?
+    )) => {
+        $(#[$smeta])*
+        $svis struct $Name $($dgen)* ( $(#[$a0])* $v0 $t0, $(#[$a1])* $v1 $t1, $(#[$a2])* $v2 $t2 );
+        $crate::__impl_derive_json!(@emit_tuple_struct $Name $ig $dg $ta $delt [0: $t0, 1: $t1, 2: $t2]);
+    };
+    (@dispatch_tuple_elems [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($dgen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt (
+        $(#[$a0:meta])* $v0:vis $t0:ty, $(#[$a1:meta])* $v1:vis $t1:ty, $(#[$a2:meta])* $v2:vis $t2:ty, $(#[$a3:meta])* $v3:vis $t3:ty $(,)?
+    )) => {
+        $(#[$smeta])*
+        $svis struct $Name $($dgen)* ( $(#[$a0])* $v0 $t0, $(#[$a1])* $v1 $t1, $(#[$a2])* $v2 $t2, $(#[$a3])* $v3 $t3 );
+        $crate::__impl_derive_json!(@emit_tuple_struct $Name $ig $dg $ta $delt [0: $t0, 1: $t1, 2: $t2, 3: $t3]);
+    };
+    (@dispatch_tuple_elems [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($dgen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt (
+        $(#[$a0:meta])* $v0:vis $t0:ty, $(#[$a1:meta])* $v1:vis $t1:ty, $(#[$a2:meta])* $v2:vis $t2:ty, $(#[$a3:meta])* $v3:vis $t3:ty, $(#[$a4:meta])* $v4:vis $t4:ty $(,)?
+    )) => {
+        $(#[$smeta])*
+        $svis struct $Name $($dgen)* ( $(#[$a0])* $v0 $t0, $(#[$a1])* $v1 $t1, $(#[$a2])* $v2 $t2, $(#[$a3])* $v3 $t3, $(#[$a4])* $v4 $t4 );
+        $crate::__impl_derive_json!(@emit_tuple_struct $Name $ig $dg $ta $delt [0: $t0, 1: $t1, 2: $t2, 3: $t3, 4: $t4]);
+    };
+    (@dispatch_tuple_elems [$(#[$smeta:meta])*] $svis:vis $Name:ident [$($dgen:tt)*] $ig:tt $dg:tt $ta:tt $delt:tt (
+        $(#[$a0:meta])* $v0:vis $t0:ty, $(#[$a1:meta])* $v1:vis $t1:ty, $(#[$a2:meta])* $v2:vis $t2:ty, $(#[$a3:meta])* $v3:vis $t3:ty, $(#[$a4:meta])* $v4:vis $t4:ty, $(#[$a5:meta])* $v5:vis $t5:ty $(,)?
+    )) => {
+        $(#[$smeta])*
+        $svis struct $Name $($dgen)* ( $(#[$a0])* $v0 $t0, $(#[$a1])* $v1 $t1, $(#[$a2])* $v2 $t2, $(#[$a3])* $v3 $t3, $(#[$a4])* $v4 $t4, $(#[$a5])* $v5 $t5 );
+        $crate::__impl_derive_json!(@emit_tuple_struct $Name $ig $dg $ta $delt [0: $t0, 1: $t1, 2: $t2, 3: $t3, 4: $t4, 5: $t5]);
+    };
+
+    // ── Enum variant `#[json(...)]` attribute TT-muncher (`rename`, `alias`) ──
+    (@munch_var_jattr () -> ($mode:ident $hdr:tt $units:tt $payloads:tt $vattrs:tt $vwire:tt $vals:tt { $($rem:tt)* })) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units $payloads $vattrs $vwire $vals { $($rem)* });
+    };
+    (@munch_var_jattr (, $($jr:tt)*) -> $st:tt) => {
+        $crate::__impl_derive_json!(@munch_var_jattr ($($jr)*) -> $st);
+    };
+    (@munch_var_jattr (rename = $w:literal $($jr:tt)*) -> ($mode:ident $hdr:tt $units:tt $payloads:tt $vattrs:tt $old_w:tt $vals:tt $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_var_jattr ($($jr)*) -> ($mode $hdr $units $payloads $vattrs [$w] $vals $rem));
+    };
+    (@munch_var_jattr (alias = $a:literal $($jr:tt)*) -> ($mode:ident $hdr:tt $units:tt $payloads:tt $vattrs:tt $vwire:tt [$($vals:tt)*] $rem:tt)) => {
+        $crate::__impl_derive_json!(@munch_var_jattr ($($jr)*) -> ($mode $hdr $units $payloads $vattrs $vwire [$($vals)* [$a]] $rem));
+    };
+
+    // Finish parsing a struct variant's inner fields and resume `@munch_variants`:
+    (@finish_fields (enum_struct_var $mode:ident $hdr:tt $units:tt [$($payloads:tt)*] $vattrs:tt $V:ident $vwire:tt $vals:tt { $($rem:tt)* }) [$hc:ident] $pfields:tt) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units [
+            $($payloads)*
+            { kind: struct_v, attrs: $vattrs, name: $V, wire: $vwire, aliases: $vals, hc: [$hc], fields: $pfields }
+        ] [] [] [] { $($rem)* });
+    };
+
+    // ── Enum variant list TT-muncher ──
+    (@munch_variants $mode:ident $hdr:tt $units:tt $payloads:tt $vattrs:tt $vwire:tt $vals:tt {
+        #[json($($j:tt)*)] $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_var_jattr ($($j)*) -> ($mode $hdr $units $payloads $vattrs $vwire $vals { $($rest)* }));
+    };
+    (@munch_variants $mode:ident $hdr:tt $units:tt $payloads:tt [$(#[$va:meta])*] $vwire:tt $vals:tt {
+        #[$m:meta] $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units $payloads [$(#[$va])* #[$m]] $vwire $vals { $($rest)* });
+    };
+    // Struct variant `Variant { ... }, rest...`
+    (@munch_variants $mode:ident $hdr:tt $units:tt $payloads:tt $vattrs:tt [] $vals:tt {
+        $V:ident { $($vf:tt)* } $(, $($rest:tt)*)?
+    }) => {
+        $crate::__impl_derive_json!(@munch_fields (enum_struct_var $mode $hdr $units $payloads $vattrs $V [::core::stringify!($V)] $vals { $($($rest)*)? }) [false] [] [] [] [] [trait] [always] { $($vf)* });
+    };
+    (@munch_variants $mode:ident $hdr:tt $units:tt $payloads:tt $vattrs:tt [$w:literal] $vals:tt {
+        $V:ident { $($vf:tt)* } $(, $($rest:tt)*)?
+    }) => {
+        $crate::__impl_derive_json!(@munch_fields (enum_struct_var $mode $hdr $units $payloads $vattrs $V [$w] $vals { $($($rest)*)? }) [false] [] [] [] [] [trait] [always] { $($vf)* });
+    };
+    // Newtype variant `Variant(T0), rest...`
+    (@munch_variants $mode:ident $hdr:tt $units:tt [$($payloads:tt)*] $vattrs:tt [] $vals:tt {
+        $V:ident ( $t0:ty $(,)? ) $(, $($rest:tt)*)?
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units [
+            $($payloads)*
+            { kind: newtype_v, attrs: $vattrs, name: $V, wire: [::core::stringify!($V)], aliases: $vals, tys: [$t0] }
+        ] [] [] [] { $($($rest)*)? });
+    };
+    (@munch_variants $mode:ident $hdr:tt $units:tt [$($payloads:tt)*] $vattrs:tt [$w:literal] $vals:tt {
+        $V:ident ( $t0:ty $(,)? ) $(, $($rest:tt)*)?
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units [
+            $($payloads)*
+            { kind: newtype_v, attrs: $vattrs, name: $V, wire: [$w], aliases: $vals, tys: [$t0] }
+        ] [] [] [] { $($($rest)*)? });
+    };
+    // Tuple variant `Variant(T0, T1, ...), rest...`
+    (@munch_variants $mode:ident $hdr:tt $units:tt [$($payloads:tt)*] $vattrs:tt [] $vals:tt {
+        $V:ident ( $t0:ty $(, $t:ty)+ $(,)? ) $(, $($rest:tt)*)?
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units [
+            $($payloads)*
+            { kind: tuple_v, attrs: $vattrs, name: $V, wire: [::core::stringify!($V)], aliases: $vals, tys: [$t0 $(, $t)+] }
+        ] [] [] [] { $($($rest)*)? });
+    };
+    (@munch_variants $mode:ident $hdr:tt $units:tt [$($payloads:tt)*] $vattrs:tt [$w:literal] $vals:tt {
+        $V:ident ( $t0:ty $(, $t:ty)+ $(,)? ) $(, $($rest:tt)*)?
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr $units [
+            $($payloads)*
+            { kind: tuple_v, attrs: $vattrs, name: $V, wire: [$w], aliases: $vals, tys: [$t0 $(, $t)+] }
+        ] [] [] [] { $($($rest)*)? });
+    };
+    // Unit variant `Variant, rest...` or trailing `Variant`
+    (@munch_variants $mode:ident $hdr:tt [$($units:tt)*] $payloads:tt $vattrs:tt [] $vals:tt {
+        $V:ident , $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr [
+            $($units)*
+            { attrs: $vattrs, name: $V, wire: [::core::stringify!($V)], aliases: $vals }
+        ] $payloads [] [] [] { $($rest)* });
+    };
+    (@munch_variants $mode:ident $hdr:tt [$($units:tt)*] $payloads:tt $vattrs:tt [$w:literal] $vals:tt {
+        $V:ident , $($rest:tt)*
+    }) => {
+        $crate::__impl_derive_json!(@munch_variants $mode $hdr [
+            $($units)*
+            { attrs: $vattrs, name: $V, wire: [$w], aliases: $vals }
+        ] $payloads [] [] [] { $($rest)* });
+    };
+    (@munch_variants $mode:ident $hdr:tt [$($units:tt)*] $payloads:tt $vattrs:tt [] $vals:tt {
+        $V:ident
+    }) => {
+        $crate::__impl_derive_json!(@finish_enum $mode $hdr [
+            $($units)*
+            { attrs: $vattrs, name: $V, wire: [::core::stringify!($V)], aliases: $vals }
+        ] $payloads);
+    };
+    (@munch_variants $mode:ident $hdr:tt [$($units:tt)*] $payloads:tt $vattrs:tt [$w:literal] $vals:tt {
+        $V:ident
+    }) => {
+        $crate::__impl_derive_json!(@finish_enum $mode $hdr [
+            $($units)*
+            { attrs: $vattrs, name: $V, wire: [$w], aliases: $vals }
+        ] $payloads);
+    };
+    (@munch_variants $mode:ident $hdr:tt $units:tt $payloads:tt [] [] [] {}) => {
+        $crate::__impl_derive_json!(@finish_enum $mode $hdr $units $payloads);
+    };
+
+    // ── Emit enum variant declarations ──
+    // ── Emit enum declaration via item-position TT-muncher (no macro calls in variant position) ──
+    (@emit_enum_raw ([$(#[$emeta:meta])*] $evis:vis $Name:ident [$($dgen:tt)*]) { $($body:tt)* }) => {
+        $(#[$emeta])*
+        $evis enum $Name $($dgen)* {
+            $($body)*
+        }
+    };
+    (@build_enum_item $decl_hdr:tt [ $($body:tt)* ] []) => {
+        $crate::__impl_derive_json!(@emit_enum_raw $decl_hdr { $($body)* });
+    };
+    (@build_enum_item $decl_hdr:tt [ $($body:tt)* ] [
+        { kind: newtype_v, attrs: [$(#[$va:meta])*], name: $V:ident, wire: $vw:tt, aliases: $va2:tt, tys: [$t0:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@build_enum_item $decl_hdr [ $($body)* $(#[$va])* $V($t0), ] [ $($rest)* ]);
+    };
+    (@build_enum_item $decl_hdr:tt [ $($body:tt)* ] [
+        { kind: tuple_v, attrs: [$(#[$va:meta])*], name: $V:ident, wire: $vw:tt, aliases: $va2:tt, tys: [$($t:ty),+] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@build_enum_item $decl_hdr [ $($body)* $(#[$va])* $V($($t),+), ] [ $($rest)* ]);
+    };
+    (@build_enum_item $decl_hdr:tt [ $($body:tt)* ] [
+        { kind: struct_v, attrs: [$(#[$va:meta])*], name: $V:ident, wire: $vw:tt, aliases: $va2:tt, hc: $hc:tt, fields: [
+            $({ attrs: [$(#[$fa:meta])*], vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: $fw:tt, aliases: $fal:tt, miss: $fms:tt, ser: $fsr:tt })*
+        ] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@build_enum_item $decl_hdr [
+            $($body)*
+            $(#[$va])* $V { $($(#[$fa])* $fnm : $fty,)* },
+        ] [ $($rest)* ]);
+    };
+
+    // ── Externally tagged enum `match` builders (no macro calls in match-arm position) ──
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] []) => {
+        match $self_v {
+            $($arms)*
+        }
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: newtype_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V(__v0) => {
+                $w.__struct_field_first(
+                    ::core::concat!("{\"", $($vw)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($vw)+, "\": ").as_bytes(),
+                );
+                <$t0 as $crate::codec::JsonSerialize>::json_serialize(__v0, $w)?;
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V(__v0, __v1) => {
+                $w.__struct_field_first(::core::concat!("{\"", $($vw)+, "\":").as_bytes(), ::core::concat!("\"", $($vw)+, "\": ").as_bytes());
+                $crate::codec::JsonSerialize::json_serialize(&(__v0, __v1), $w)?;
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V(__v0, __v1, __v2) => {
+                $w.__struct_field_first(::core::concat!("{\"", $($vw)+, "\":").as_bytes(), ::core::concat!("\"", $($vw)+, "\": ").as_bytes());
+                $crate::codec::JsonSerialize::json_serialize(&(__v0, __v1, __v2), $w)?;
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty, $t3:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V(__v0, __v1, __v2, __v3) => {
+                $w.__struct_field_first(::core::concat!("{\"", $($vw)+, "\":").as_bytes(), ::core::concat!("\"", $($vw)+, "\": ").as_bytes());
+                $crate::codec::JsonSerialize::json_serialize(&(__v0, __v1, __v2, __v3), $w)?;
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty, $t3:ty, $t4:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V(__v0, __v1, __v2, __v3, __v4) => {
+                $w.__struct_field_first(::core::concat!("{\"", $($vw)+, "\":").as_bytes(), ::core::concat!("\"", $($vw)+, "\": ").as_bytes());
+                $crate::codec::JsonSerialize::json_serialize(&(__v0, __v1, __v2, __v3, __v4), $w)?;
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty, $t3:ty, $t4:ty, $t5:ty] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V(__v0, __v1, __v2, __v3, __v4, __v5) => {
+                $w.__struct_field_first(::core::concat!("{\"", $($vw)+, "\":").as_bytes(), ::core::concat!("\"", $($vw)+, "\": ").as_bytes());
+                $crate::codec::JsonSerialize::json_serialize(&(__v0, __v1, __v2, __v3, __v4, __v5), $w)?;
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+    (@ser_ext_match $self_v:ident $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: struct_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, hc: $hc:tt, fields: [
+            $({ attrs: $fa:tt, vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: [$($fw:tt)+], aliases: $fal:tt, miss: $fms:tt, ser: $fsr:tt })*
+        ] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_ext_match $self_v $Name $w [
+            $($arms)*
+            $Name::$V { $($fnm),* } => {
+                $w.__struct_field_first(
+                    ::core::concat!("{\"", $($vw)+, "\":").as_bytes(),
+                    ::core::concat!("\"", $($vw)+, "\": ").as_bytes(),
+                );
+                let mut __wrote = false;
+                $(
+                    $crate::__impl_derive_json!(@ser_cond_field $fsr $fnm, [$($fw)+], $w, __wrote);
+                )*
+                if __wrote {
+                    $w.__struct_end();
+                } else {
+                    $w.__struct_empty();
+                }
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: newtype_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty] }) => {{
+        let __val = <$t0 as $crate::codec::JsonDeserialize<$de>>::json_deserialize($vv.__with_scratch(&mut *$scratch))
+            .map_err(|__e| __e.with_field($($vw)+))?;
+        $Name::$V(__val)
+    }};
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty] }) => {{
+        let __t = <($t0, $t1) as $crate::codec::JsonDeserialize<$de>>::json_deserialize($vv.__with_scratch(&mut *$scratch))
+            .map_err(|__e| __e.with_field($($vw)+))?;
+        $Name::$V(__t.0, __t.1)
+    }};
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty] }) => {{
+        let __t = <($t0, $t1, $t2) as $crate::codec::JsonDeserialize<$de>>::json_deserialize($vv.__with_scratch(&mut *$scratch))
+            .map_err(|__e| __e.with_field($($vw)+))?;
+        $Name::$V(__t.0, __t.1, __t.2)
+    }};
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty, $t3:ty] }) => {{
+        let __t = <($t0, $t1, $t2, $t3) as $crate::codec::JsonDeserialize<$de>>::json_deserialize($vv.__with_scratch(&mut *$scratch))
+            .map_err(|__e| __e.with_field($($vw)+))?;
+        $Name::$V(__t.0, __t.1, __t.2, __t.3)
+    }};
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty, $t3:ty, $t4:ty] }) => {{
+        let __t = <($t0, $t1, $t2, $t3, $t4) as $crate::codec::JsonDeserialize<$de>>::json_deserialize($vv.__with_scratch(&mut *$scratch))
+            .map_err(|__e| __e.with_field($($vw)+))?;
+        $Name::$V(__t.0, __t.1, __t.2, __t.3, __t.4)
+    }};
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: tuple_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, tys: [$t0:ty, $t1:ty, $t2:ty, $t3:ty, $t4:ty, $t5:ty] }) => {{
+        let __t = <($t0, $t1, $t2, $t3, $t4, $t5) as $crate::codec::JsonDeserialize<$de>>::json_deserialize($vv.__with_scratch(&mut *$scratch))
+            .map_err(|__e| __e.with_field($($vw)+))?;
+        $Name::$V(__t.0, __t.1, __t.2, __t.3, __t.4, __t.5)
+    }};
+    (@de_ext_payload [$de:lifetime] $Name:ident $vv:ident $scratch:ident { kind: struct_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, hc: $hc:tt, fields: [
+        $({ attrs: $fa:tt, vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: [$($fw:tt)+], aliases: [$([$($fal:tt)+])*], miss: $fms:tt, ser: $fsr:tt })*
+    ] }) => {{
+        let __vname: &'static str = $($vw)+;
+        let (mut __inner, __iscr) = $vv
+            .__with_scratch(&mut *$scratch)
+            .__begin_object()
+            .map_err(|__e| __e.with_field(__vname))?;
+        $(let mut $fnm: ::core::option::Option<$fty> = ::core::option::Option::None;)*
+        let mut __ikb = $crate::codec::__new_vec();
+        while let ::core::option::Option::Some((__ik, __iv)) = __inner
+            .__next_field(&mut __ikb)
+            .map_err(|__e| __e.with_field(__vname))?
+        {
+            match __ik {
+                $(
+                    $($fw)+ $(| $($fal)+)* => {
+                        $crate::__impl_derive_json!(@de_slot_action [$de] $fsr $fnm : $fty, [$($fw)+], __iv, __iscr);
+                    }
+                )*
+                _ => __iv.skip(),
+            }
+        }
+        $Name::$V {
+            $(
+                $fnm: $crate::__impl_derive_json!(@de_resolve_missing_res [$de] $fms $fnm : $fty, [$($fw)+])
+                    .map_err(|__e| __e.with_field(__vname))?,
+            )*
+        }
+    }};
+
+    (@de_ext_match [$de:lifetime] $Name:ident $vk:ident $vv:ident $scratch:ident $odoc:ident $opos:ident [ $($arms:tt)* ] []) => {
+        match $vk {
+            $($arms)*
+            __other => {
+                ::core::mem::drop($vv);
+                ::core::result::Result::<Self, $crate::codec::CodecError>::Err(
+                    $crate::codec::CodecTaggedObject::__unknown_err($odoc, $opos, __other),
+                )
+            }
+        }
+    };
+    (@de_ext_match [$de:lifetime] $Name:ident $vk:ident $vv:ident $scratch:ident $odoc:ident $opos:ident [ $($arms:tt)* ] [
+        { kind: $k:ident, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: [$([$($val:tt)+])*], $($vbody:tt)* }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@de_ext_match [$de] $Name $vk $vv $scratch $odoc $opos [
+            $($arms)*
+            $($vw)+ $(| $($val)+)* => ::core::result::Result::Ok(
+                $crate::__impl_derive_json!(@de_ext_payload [$de] $Name $vv $scratch {
+                    kind: $k, attrs: $va, name: $V, wire: [$($vw)+], aliases: [$([$($val)+])*], $($vbody)*
+                })
+            ),
+        ] [ $($rest)* ])
+    };
+
+    // ── Externally tagged enum emission ──
+    (@finish_enum ext ($decl_hdr:tt $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime]) [
+        $({ attrs: [$(#[$uva:meta])*], name: $UV:ident, wire: [$($uw:tt)+], aliases: [$([$($ual:tt)+])*] })*
+    ] [ $($pvars:tt)* ]) => {
+        $crate::__impl_derive_json!(@build_enum_item $decl_hdr [
+            $($(#[$uva])* $UV,)*
+        ] [ $($pvars)* ]);
+
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = 2;
+            #[inline]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                $crate::__impl_derive_json!(@ser_ext_match self $Name w [
+                    $(
+                        $Name::$UV => {
+                            w.write_raw_json(::core::concat!("\"", $($uw)+, "\""));
+                        }
+                    )*
+                ] [ $($pvars)* ]);
+                ::core::result::Result::Ok(())
+            }
+        });
+
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline]
+            #[allow(non_snake_case, unused_mut)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                match r.peek_byte()? {
+                    b'"' => {
+                        let __err_ref = r.__pos_err("unknown enum variant");
+                        let __s = r.read_cow_str()?;
+                        match __s.as_ref() {
+                            $(
+                                $($uw)+ $(| $($ual)+)* => ::core::result::Result::Ok($Name::$UV),
+                            )*
+                            _ => ::core::result::Result::Err(__err_ref),
+                        }
+                    }
+                    b'{' => {
+                        let (mut __outer, __scratch) = r.__begin_object()?;
+                        let (__odoc, __opos) = __outer.__doc_and_pos();
+                        let mut __kb = $crate::codec::__new_vec();
+                        let ::core::option::Option::Some((__vk, __vv)) = __outer.__next_field(&mut __kb)? else {
+                            return ::core::result::Result::Err(__outer.__pos_err("expected non-empty enum variant object"));
+                        };
+                        let __res = ($crate::__impl_derive_json!(
+                            @de_ext_match [$de] $Name __vk __vv __scratch __odoc __opos [] [ $($pvars)* ]
+                        ))?;
+                        if !__outer.__try_close() {
+                            let __extra_err =
+                                __outer.__pos_err("expected single-key enum variant object");
+                            if let ::core::option::Option::Some((_, __extra)) =
+                                __outer.__next_field(&mut __kb)?
+                            {
+                                __extra.skip();
+                                return ::core::result::Result::Err(__extra_err);
+                            }
+                        }
+                        ::core::result::Result::Ok(__res)
+                    }
+                    _ => ::core::result::Result::Err(
+                        r.__pos_err("expected JSON string or single-key enum variant object"),
+                    ),
+                }
+            }
+        });
+    };
+
+    // ── Internally tagged enum (`#[json(tag = "...")]`) helpers & emission ──
+    (@ser_tag_match $self_v:ident $tag:literal $Name:ident $w:ident [ $($arms:tt)* ] []) => {
+        match $self_v {
+            $($arms)*
+        }
+    };
+    (@ser_tag_match $self_v:ident $tag:literal $Name:ident $w:ident [ $($arms:tt)* ] [
+        { kind: struct_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: $al:tt, hc: $hc:tt, fields: [
+            $({ attrs: $fa:tt, vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: [$($fw:tt)+], aliases: $fal:tt, miss: $fms:tt, ser: $fsr:tt })*
+        ] }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@ser_tag_match $self_v $tag $Name $w [
+            $($arms)*
+            $Name::$V { $($fnm),* } => {
+                $w.__struct_field_first(
+                    ::core::concat!("{\"", $tag, "\":").as_bytes(),
+                    ::core::concat!("\"", $tag, "\": ").as_bytes(),
+                );
+                $w.write_raw_json(::core::concat!("\"", $($vw)+, "\""));
+                $(
+                    $crate::__impl_derive_json!(@ser_after_tag $fsr $fnm, [$($fw)+], $w);
+                )*
+                $w.__struct_end();
+            }
+        ] [ $($rest)* ])
+    };
+
+    (@de_tag_struct_body [$de:lifetime] $tag:literal $Name:ident $V:ident $tagged:ident $scratch:ident [
+        $({ attrs: $fa:tt, vis: $fv:vis, name: $fnm:ident, ty: $fty:ty, wire: [$($fw:tt)+], aliases: [$([$($fal:tt)+])*], miss: $fms:tt, ser: $fsr:tt })*
+    ]) => {{
+        $(let mut $fnm: ::core::option::Option<$fty> = ::core::option::Option::None;)*
+        match $tagged {
+            $crate::codec::CodecTaggedObject::First(mut __obj) => {
+                let mut __kb = $crate::codec::__new_vec();
+                while let ::core::option::Option::Some((__k, __v)) = __obj.__next_field(&mut __kb)? {
+                    match __k {
+                        $(
+                            $($fw)+ $(| $($fal)+)* => {
+                                $crate::__impl_derive_json!(@de_slot_action [$de] $fsr $fnm : $fty, [$($fw)+], __v, $scratch);
+                            }
+                        )*
+                        _ => __v.skip(),
+                    }
+                }
+            }
+            $crate::codec::CodecTaggedObject::Rewind(mut __od) => {
+                let mut __obj = $crate::codec::CodecObjectCursor::__from_ondemand(&mut __od)?;
+                let mut __kb = $crate::codec::__new_vec();
+                while let ::core::option::Option::Some((__k, __v)) = __obj.__next_field(&mut __kb)? {
+                    if __k == $tag {
+                        __v.skip();
+                        continue;
+                    }
+                    match __k {
+                        $(
+                            $($fw)+ $(| $($fal)+)* => {
+                                $crate::__impl_derive_json!(@de_slot_action [$de] $fsr $fnm : $fty, [$($fw)+], __v, $scratch);
+                            }
+                        )*
+                        _ => __v.skip(),
+                    }
+                }
+            }
+        }
+        $Name::$V {
+            $(
+                $fnm: $crate::__impl_derive_json!(@de_resolve_missing_res [$de] $fms $fnm : $fty, [$($fw)+])?,
+            )*
+        }
+    }};
+
+    (@de_tag_match [$de:lifetime] $tag:literal $Name:ident $tag_val:ident $tagged:ident $scratch:ident $doc:ident $obj_pos:ident [ $($arms:tt)* ] []) => {
+        match $tag_val.as_ref() {
+            $($arms)*
+            __other => ::core::result::Result::<Self, $crate::codec::CodecError>::Err(
+                $crate::codec::CodecTaggedObject::__unknown_err($doc, $obj_pos, __other),
+            ),
+        }
+    };
+    (@de_tag_match [$de:lifetime] $tag:literal $Name:ident $tag_val:ident $tagged:ident $scratch:ident $doc:ident $obj_pos:ident [ $($arms:tt)* ] [
+        { kind: struct_v, attrs: $va:tt, name: $V:ident, wire: [$($vw:tt)+], aliases: [$([$($val:tt)+])*], hc: $hc:tt, fields: $pfields:tt }
+        $($rest:tt)*
+    ]) => {
+        $crate::__impl_derive_json!(@de_tag_match [$de] $tag $Name $tag_val $tagged $scratch $doc $obj_pos [
+            $($arms)*
+            $($vw)+ $(| $($val)+)* => ::core::result::Result::Ok(
+                $crate::__impl_derive_json!(@de_tag_struct_body [$de] $tag $Name $V $tagged $scratch $pfields)
+            ),
+        ] [ $($rest)* ])
+    };
+
+    (@finish_enum tag (($tag:literal) $decl_hdr:tt $Name:ident $ig:tt $dg:tt $ta:tt [$de:lifetime]) [
+        $({ attrs: [$(#[$uva:meta])*], name: $UV:ident, wire: [$($uw:tt)+], aliases: [$([$($ual:tt)+])*] })*
+    ] [ $($pvars:tt)* ]) => {
+        $crate::__impl_derive_json!(@build_enum_item $decl_hdr [
+            $($(#[$uva])* $UV,)*
+        ] [ $($pvars)* ]);
+
+        $crate::__impl_derive_json!(@emit_ser $ig $Name $ta {
+            const MIN_JSON_BYTES: usize = 6 + $tag.len();
+            #[inline]
+            fn json_serialize<const PRETTY: bool>(
+                &self,
+                w: &mut $crate::codec::CodecWriter<'_, PRETTY>,
+            ) -> ::core::result::Result<(), $crate::codec::CodecError> {
+                $crate::__impl_derive_json!(@ser_tag_match self $tag $Name w [
+                    $(
+                        $Name::$UV => {
+                            if !PRETTY {
+                                w.write_raw_json(::core::concat!("{\"", $tag, "\":\"", $($uw)+, "\"}"));
+                            } else {
+                                w.__struct_field_first(
+                                    ::core::concat!("{\"", $tag, "\":").as_bytes(),
+                                    ::core::concat!("\"", $tag, "\": ").as_bytes(),
+                                );
+                                w.write_raw_json(::core::concat!("\"", $($uw)+, "\""));
+                                w.__struct_end();
+                            }
+                        }
+                    )*
+                ] [ $($pvars)* ]);
+                ::core::result::Result::Ok(())
+            }
+        });
+
+        $crate::__impl_derive_json!(@emit_de $dg [$de] $Name $ta {
+            #[inline]
+            #[allow(non_snake_case, unused_mut)]
+            fn json_deserialize(
+                r: $crate::codec::CodecReader<'_, $de, '_, '_>,
+            ) -> ::core::result::Result<Self, $crate::codec::CodecError> {
+                let (__tag_val, __tagged, __scratch, __obj_pos, __doc) =
+                    r.__begin_tagged_object(::core::concat!("\"", $tag, "\":").as_bytes(), $tag)?;
+                $crate::__impl_derive_json!(@de_tag_match [$de] $tag $Name __tag_val __tagged __scratch __doc __obj_pos [
+                    $(
+                        $($uw)+ $(| $($ual)+)* => {
+                            if let $crate::codec::CodecTaggedObject::First(mut __obj) = __tagged
+                                && !__obj.__try_close()
+                            {
+                                let mut __kb = $crate::codec::__new_vec();
+                                while let ::core::option::Option::Some((_, __v)) = __obj.__next_field(&mut __kb)? {
+                                    __v.skip();
+                                }
+                            }
+                            ::core::result::Result::Ok($Name::$UV)
+                        }
+                    )*
+                ] [ $($pvars)* ])
+            }
+        });
+    };
+
+    // ── Outer item attribute collection (`#[json(tag = "...")]` vs regular Rust attributes) ──
+    (@item_attrs [$(#[$kept:meta])*] $tag_opt:tt #[json(tag = $tag:literal)] $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@item_attrs [$(#[$kept])*] [Some($tag)] $($rest)*);
+    };
+    (@item_attrs [$(#[$kept:meta])*] $tag_opt:tt #[$m:meta] $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@item_attrs [$(#[$kept])* #[$m]] $tag_opt $($rest)*);
+    };
+    (@item_attrs $kept:tt [None] $vis:vis struct $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_struct $kept $vis $($rest)*);
+    };
+    (@item_attrs $kept:tt $tag_opt:tt $vis:vis enum $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_enum $kept $tag_opt $vis $($rest)*);
+    };
+
+    // ── Struct header & body shape dispatch ──
+    // Named-field structs:
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident < $lt:lifetime $(, $T:ident)+ > { $($fields:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_def $kept $vis $Name [<$lt $(, $T)+>] [$lt $(, $T : $crate::codec::JsonSerialize)+] [$lt $(, $T : $crate::codec::JsonDeserialize<$lt>)+] [<$lt $(, $T)+>] [$lt])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident < $lt:lifetime > { $($fields:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_def $kept $vis $Name [<$lt>] [$lt] [$lt] [<$lt>] [$lt])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident < $($T:ident),+ > { $($fields:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_def $kept $vis $Name [<$($T),+>] [$($T : $crate::codec::JsonSerialize),+] ['__de $(, $T : $crate::codec::JsonDeserialize<'__de>)+] [<$($T),+>] ['__de])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident { $($fields:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_def $kept $vis $Name [] [] ['__de] [] ['__de])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+
+    // Newtype & tuple structs:
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident < $lt:lifetime $(, $T:ident)+ > ( $($elems:tt)+ ) ; $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_tuple_elems
+            $kept $vis $Name [<$lt $(, $T)+>] [$lt $(, $T : $crate::codec::JsonSerialize)+] [$lt $(, $T : $crate::codec::JsonDeserialize<$lt>)+] [<$lt $(, $T)+>] [$lt] ($($elems)+)
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident < $lt:lifetime > ( $($elems:tt)+ ) ; $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_tuple_elems
+            $kept $vis $Name [<$lt>] [$lt] [$lt] [<$lt>] [$lt] ($($elems)+)
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident < $($T:ident),+ > ( $($elems:tt)+ ) ; $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_tuple_elems
+            $kept $vis $Name [<$($T),+>] [$($T : $crate::codec::JsonSerialize),+] ['__de $(, $T : $crate::codec::JsonDeserialize<'__de>)+] [<$($T),+>] ['__de] ($($elems)+)
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_struct $kept:tt $vis:vis $Name:ident ( $($elems:tt)+ ) ; $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_tuple_elems
+            $kept $vis $Name [] [] ['__de] [] ['__de] ($($elems)+)
+        );
+        $crate::derive_json!($($tail)*);
+    };
+
+    // Unit structs:
+    (@dispatch_struct [$(#[$smeta:meta])*] $vis:vis $Name:ident ; $($tail:tt)*) => {
+        $(#[$smeta])*
+        $vis struct $Name;
+        $crate::__impl_derive_json!(@emit_unit_struct $Name [] ['__de] [] ['__de]);
+        $crate::derive_json!($($tail)*);
+    };
+
+    // ── Enum header dispatch (externally tagged & internally tagged `#[json(tag = "...")]`) ──
+    (@dispatch_enum $kept:tt [None] $vis:vis $Name:ident < $lt:lifetime $(, $T:ident)+ > { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants ext
+            (($kept $vis $Name [<$lt $(, $T)+>]) $Name [$lt $(, $T : $crate::codec::JsonSerialize)+] [$lt $(, $T : $crate::codec::JsonDeserialize<$lt>)+] [<$lt $(, $T)+>] [$lt])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_enum $kept:tt [None] $vis:vis $Name:ident < $lt:lifetime > { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants ext
+            (($kept $vis $Name [<$lt>]) $Name [$lt] [$lt] [<$lt>] [$lt])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_enum $kept:tt [None] $vis:vis $Name:ident < $($T:ident),+ > { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants ext
+            (($kept $vis $Name [<$($T),+>]) $Name [$($T : $crate::codec::JsonSerialize),+] ['__de $(, $T : $crate::codec::JsonDeserialize<'__de>)+] [<$($T),+>] ['__de])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_enum $kept:tt [None] $vis:vis $Name:ident { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants ext
+            (($kept $vis $Name []) $Name [] ['__de] [] ['__de])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+
+    (@dispatch_enum $kept:tt [Some($tag:literal)] $vis:vis $Name:ident < $lt:lifetime $(, $T:ident)+ > { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants tag
+            (($tag) ($kept $vis $Name [<$lt $(, $T)+>]) $Name [$lt $(, $T : $crate::codec::JsonSerialize)+] [$lt $(, $T : $crate::codec::JsonDeserialize<$lt>)+] [<$lt $(, $T)+>] [$lt])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_enum $kept:tt [Some($tag:literal)] $vis:vis $Name:ident < $lt:lifetime > { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants tag
+            (($tag) ($kept $vis $Name [<$lt>]) $Name [$lt] [$lt] [<$lt>] [$lt])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_enum $kept:tt [Some($tag:literal)] $vis:vis $Name:ident < $($T:ident),+ > { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants tag
+            (($tag) ($kept $vis $Name [<$($T),+>]) $Name [$($T : $crate::codec::JsonSerialize),+] ['__de $(, $T : $crate::codec::JsonDeserialize<'__de>)+] [<$($T),+>] ['__de])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
+    (@dispatch_enum $kept:tt [Some($tag:literal)] $vis:vis $Name:ident { $($vars:tt)* } $($tail:tt)*) => {
+        $crate::__impl_derive_json!(@munch_variants tag
+            (($tag) ($kept $vis $Name []) $Name [] ['__de] [] ['__de])
+            [] [] [] [] [] { $($vars)* }
+        );
+        $crate::derive_json!($($tail)*);
+    };
 }
 
 /// Declarative macro generating [`JsonSerialize`] and [`JsonDeserialize`] implementations
-/// for owned structs, borrowing structs (`<'a>`), or pre-declared structs via `impl`.
+/// for structs (named, newtype, tuple, unit, generic, or zero-copy `<'a>`), enums (unit,
+/// externally tagged, or internally tagged via `#[json(tag = "...")]`), field attributes
+/// (`rename`, `alias`, `default`, `skip_serializing_if_none`, `skip_serializing_if`, `skip`),
+/// and pre-declared structs via `impl`.
 #[macro_export]
 macro_rules! derive_json {
     () => {};
     (
-        $(#[$meta:meta])*
-        $vis:vis struct $Name:ident <$lt:lifetime> {
+        impl <$lt:lifetime $(, $T:ident)+> $Name:ident <$lt2:lifetime $(, $T2:ident)+> {
             $($fields:tt)*
         }
         $($rest:tt)*
     ) => {
-        $(#[$meta])*
-        $vis struct $Name<$lt> {
-            $($fields)*
-        }
-        $crate::__impl_derive_json!(@impl [$lt] [$lt] $Name { $($fields)* });
-        $crate::derive_json!($($rest)*);
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $Name:ident {
-            $($fields:tt)*
-        }
-        $($rest:tt)*
-    ) => {
-        $(#[$meta])*
-        $vis struct $Name {
-            $($fields)*
-        }
-        $crate::__impl_derive_json!(@impl [] ['__de] $Name { $($fields)* });
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_impl_only $Name [$lt $(, $T : $crate::codec::JsonSerialize)+] [$lt $(, $T : $crate::codec::JsonDeserialize<$lt>)+] [<$lt $(, $T)+>] [$lt])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
         $crate::derive_json!($($rest)*);
     };
     (
@@ -2998,7 +5185,22 @@ macro_rules! derive_json {
         }
         $($rest:tt)*
     ) => {
-        $crate::__impl_derive_json!(@impl [$lt] [$lt] $Name { $($fields)* });
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_impl_only $Name [$lt] [$lt] [<$lt>] [$lt])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
+        $crate::derive_json!($($rest)*);
+    };
+    (
+        impl <$($T:ident),+> $Name:ident <$($T2:ident),+> {
+            $($fields:tt)*
+        }
+        $($rest:tt)*
+    ) => {
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_impl_only $Name [$($T : $crate::codec::JsonSerialize),+] ['__de $(, $T : $crate::codec::JsonDeserialize<'__de>)+] [<$($T),+>] ['__de])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
         $crate::derive_json!($($rest)*);
     };
     (
@@ -3007,8 +5209,23 @@ macro_rules! derive_json {
         }
         $($rest:tt)*
     ) => {
-        $crate::__impl_derive_json!(@impl [] ['__de] $Name { $($fields)* });
+        $crate::__impl_derive_json!(@munch_fields
+            (struct_impl_only $Name [] ['__de] [] ['__de])
+            [false] [] [] [] [] [trait] [always] { $($fields)* }
+        );
         $crate::derive_json!($($rest)*);
+    };
+    (#[json(tag = $tag:literal)] $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@item_attrs [] [Some($tag)] $($rest)*);
+    };
+    (#[$m:meta] $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@item_attrs [#[$m]] [None] $($rest)*);
+    };
+    ($vis:vis struct $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_struct [] $vis $($rest)*);
+    };
+    ($vis:vis enum $($rest:tt)*) => {
+        $crate::__impl_derive_json!(@dispatch_enum [] [None] $vis $($rest)*);
     };
 }
 
@@ -3189,5 +5406,251 @@ mod tests {
         let dec_mt: Vec<Order<'_>> = decode_ndjson_par(&nd_1t).unwrap();
         assert_eq!(dec_1t, items);
         assert_eq!(dec_mt, items);
+
+        #[cfg(feature = "std")]
+        {
+            let mut streamed = Vec::new();
+            encode_ndjson_to_writer(&mut streamed, &items).unwrap();
+            assert_eq!(streamed, nd_1t);
+
+            let mut read_back = Vec::with_capacity(items.len());
+            for_each_ndjson_reader(std::io::Cursor::new(&streamed), |ord: OrderOwned| {
+                read_back.push(ord.id);
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(read_back.len(), items.len());
+            assert_eq!(read_back[0], 0);
+            assert_eq!(read_back[2_499], 2_499);
+
+            // Force multi-chunk > 64 KiB streaming `to_writer` & `from_reader`.
+            let mut w_out = Vec::new();
+            to_writer(&mut w_out, &items).unwrap();
+            let parsed_reader: Vec<OrderOwned> = from_reader(std::io::Cursor::new(&w_out)).unwrap();
+            assert_eq!(parsed_reader.len(), items.len());
+        }
+    }
+
+    fn is_zero_u32(v: &u32) -> bool {
+        *v == 0
+    }
+
+    derive_json! {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct OrderOwned {
+            pub id: u64,
+            pub symbol: Box<str>,
+            pub note: Arc<str>,
+            pub qty: i32,
+            pub price: f64,
+            pub active: bool,
+            pub tag: Option<Rc<str>>,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct UserId(pub core::num::NonZeroU64);
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Point2f(pub f32, pub f32);
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct MarkerUnit;
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Envelope<'a, T> {
+            #[json(rename = "type", alias = "kind")]
+            pub kind: &'a str,
+            #[json(default = 7)]
+            pub version: u32,
+            #[json(default, skip_serializing_if = is_zero_u32)]
+            pub retries: u32,
+            #[json(skip_serializing_if_none)]
+            pub trace: Option<&'a str>,
+            #[json(skip)]
+            pub local_cache: usize,
+            pub payload: T,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum Side {
+            #[json(rename = "buy", alias = "BUY")]
+            Buy,
+            #[json(rename = "sell", alias = "SELL")]
+            Sell,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum WireMsg<'a> {
+            #[json(rename = "hb")]
+            Heartbeat,
+            Uid(UserId),
+            Coords(f64, f64),
+            Trade {
+                id: u64,
+                #[json(rename = "sym")]
+                symbol: &'a str,
+                #[json(default)]
+                side: Option<Side>,
+            },
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        #[json(tag = "op")]
+        pub enum TaggedEvent<'a> {
+            #[json(rename = "ping")]
+            Ping,
+            #[json(rename = "exec", alias = "fill")]
+            Exec {
+                id: u64,
+                #[json(rename = "sym")]
+                symbol: &'a str,
+                #[json(default = 1)]
+                lots: u32,
+                #[json(skip_serializing_if_none)]
+                memo: Option<&'a str>,
+            },
+        }
+    }
+
+    #[test]
+    fn derive_enums_attributes_generics_newtypes_dom_bridge_and_diagnostics() {
+        // 1. Unit, externally tagged, and internally tagged enums (both tag-first and out-of-order!)
+        assert_eq!(to_string(&Side::Buy).unwrap(), r#""buy""#);
+        assert_eq!(from_str::<Side>(r#""BUY""#).unwrap(), Side::Buy);
+
+        let ord_owned = OrderOwned {
+            id: 501,
+            symbol: "TNK".into(),
+            note: Arc::from("smart-ptrs"),
+            qty: -12,
+            price: 99.5,
+            active: true,
+            tag: Some(Rc::from("v1")),
+        };
+        let ord_json = to_string(&ord_owned).unwrap();
+        assert_eq!(from_str::<OrderOwned>(&ord_json).unwrap(), ord_owned);
+
+        let msgs = alloc::vec![
+            WireMsg::Heartbeat,
+            WireMsg::Uid(UserId(core::num::NonZeroU64::new(42).unwrap())),
+            WireMsg::Coords(12.5, -3.75),
+            WireMsg::Trade {
+                id: 9,
+                symbol: "TNK",
+                side: Some(Side::Sell),
+            },
+        ];
+        let msgs_json = to_string(&msgs).unwrap();
+        let msgs_rt: Vec<WireMsg<'_>> = from_str(&msgs_json).unwrap();
+        assert_eq!(msgs_rt, msgs);
+        assert_eq!(
+            from_str::<Vec<WireMsg<'_>>>(&to_string_pretty(&msgs).unwrap()).unwrap(),
+            msgs
+        );
+
+        let ev1 = TaggedEvent::Ping;
+        assert_eq!(to_string(&ev1).unwrap(), r#"{"op":"ping"}"#);
+        assert_eq!(
+            from_str::<TaggedEvent<'_>>(r#"{"op":"ping","extra":1}"#).unwrap(),
+            ev1
+        );
+
+        let ev2 = TaggedEvent::Exec {
+            id: 77,
+            symbol: "NVME",
+            lots: 4,
+            memo: None,
+        };
+        let ev2_json = to_string(&ev2).unwrap();
+        assert_eq!(ev2_json, r#"{"op":"exec","id":77,"sym":"NVME","lots":4}"#);
+        assert_eq!(from_str::<TaggedEvent<'_>>(&ev2_json).unwrap(), ev2);
+
+        // Out-of-order tag at the very end of the JSON object still borrows zero-copy `&'de str`!
+        let reordered_ev = br#"{"sym":"ZERO_COPY","id":88,"op":"fill"}"#;
+        let parsed_reordered: TaggedEvent<'_> = from_slice(reordered_ev).unwrap();
+        match parsed_reordered {
+            TaggedEvent::Exec {
+                id,
+                symbol,
+                lots,
+                memo,
+            } => {
+                assert_eq!((id, symbol, lots, memo), (88, "ZERO_COPY", 1, None));
+                let base = reordered_ev.as_ptr() as usize;
+                assert!(
+                    (symbol.as_ptr() as usize) >= base
+                        && (symbol.as_ptr() as usize) < base + reordered_ev.len()
+                );
+            }
+            _ => panic!("expected Exec"),
+        }
+
+        // 2. Attributes (`rename`, `alias`, `default`, `skip_serializing_if`, `skip_serializing_if_none`, `skip`), generics, tuple structs, unit structs, Duration, NonZero, FlatArena/Tape/Arena
+        let env = Envelope {
+            kind: "metric",
+            version: 7,
+            retries: 0,
+            trace: None,
+            local_cache: 999,
+            payload: Point2f(1.5, -2.25),
+        };
+        let env_json = to_string(&env).unwrap();
+        assert_eq!(
+            env_json,
+            r#"{"type":"metric","version":7,"payload":[1.5,-2.25]}"#
+        );
+        let env_alias: Envelope<'_, Point2f> =
+            from_str(r#"{"kind":"metric","payload":[1.5,-2.25]}"#).unwrap();
+        assert_eq!(env_alias.kind, "metric");
+        assert_eq!(env_alias.version, 7);
+        assert_eq!(env_alias.retries, 0);
+        assert_eq!(env_alias.local_cache, 0);
+        assert_eq!(env_alias.payload, Point2f(1.5, -2.25));
+
+        assert_eq!(to_string(&MarkerUnit).unwrap(), "null");
+        assert_eq!(from_str::<MarkerUnit>("null").unwrap(), MarkerUnit);
+
+        assert!(from_str::<UserId>("0").is_err());
+        let dur = core::time::Duration::new(12, 345_000_000);
+        assert_eq!(
+            from_str::<core::time::Duration>(&to_string(&dur).unwrap()).unwrap(),
+            dur
+        );
+
+        // Dynamic FlatArena & Tape inside typed generic struct
+        let dyn_src = r#"{"type":"dyn","payload":{"nested":[1,true,"ok"]}}"#;
+        let flat_env: Envelope<'_, crate::tape::FlatArena> = from_str(dyn_src).unwrap();
+        assert_eq!(
+            to_string(&flat_env).unwrap(),
+            r#"{"type":"dyn","version":7,"payload":{"nested":[1,true,"ok"]}}"#
+        );
+        let tape_env: Envelope<'_, crate::tape::Tape<'_>> = from_str(dyn_src).unwrap();
+        assert_eq!(tape_env.payload.root().get("nested").unwrap().len(), 3);
+        assert_eq!(
+            to_string(&tape_env).unwrap(),
+            r#"{"type":"dyn","version":7,"payload":{"nested":[1,true,"ok"]}}"#
+        );
+
+        #[cfg(feature = "dom")]
+        {
+            let dom_env: Envelope<'_, crate::value::Arena> = from_str(dyn_src).unwrap();
+            assert_eq!(
+                to_string(&dom_env).unwrap(),
+                r#"{"type":"dyn","version":7,"payload":{"nested":[1,true,"ok"]}}"#
+            );
+        }
+
+        // 3. Exact line, col, byte_offset, and JSONPath trail diagnostics!
+        let bad_nested = "{\n  \"type\": \"batch\",\n  \"payload\": [\n    {\"id\": 1, \"sym\": \"A\"},\n    {\"id\": \"oops\", \"sym\": \"B\"}\n  ]\n}";
+        let err = from_str::<Envelope<'_, Vec<WireMsg<'_>>>>(bad_nested).unwrap_err();
+        // Wait: WireMsg expects externally tagged object {"Trade": ...}, let's test Envelope<Vec<Order>>!
+        let _ = err;
+        let bad_orders = "{\n  \"type\": \"batch\",\n  \"payload\": [\n    {\"id\":1,\"symbol\":\"A\",\"note\":\"n\",\"qty\":1,\"price\":1.0,\"active\":true},\n    {\"id\":2,\"symbol\":\"B\",\"note\":\"n\",\"qty\":\"bad\",\"price\":1.0,\"active\":true}\n  ]\n}";
+        let oerr = from_str::<Envelope<'_, Vec<Order<'_>>>>(bad_orders).unwrap_err();
+        assert_eq!(oerr.line(), 5);
+        assert!(oerr.col() > 30);
+        assert!(oerr.byte_offset() > 100);
+        assert_eq!(oerr.path(), Some("$.payload[1].qty"));
+        assert!(oerr.to_string().contains("$.payload[1].qty"));
     }
 }

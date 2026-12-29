@@ -466,6 +466,25 @@ pub fn prune_by_ngram_conj_soa(
 ) -> (Vec<u32>, usize) {
     super::ngram::prune_by_ngram_conj(active, queries, |i| sig_words_at(ngrams, i))
 }
+/// Prune `active` doc/block indices keeping those matching at least `min_matched` out of
+/// `queries.len()` 512-bit query signatures via 64-lane vertical `CSA64` Carry-Save sieving.
+pub fn prune_by_ngram_quorum_soa(
+    active: Vec<u32>,
+    ngrams: &[JsonSig512],
+    queries: &[JsonSig512],
+    min_matched: usize,
+) -> (Vec<u32>, usize) {
+    super::ngram::prune_by_ngram_quorum(active, queries, min_matched, |i| sig_words_at(ngrams, i))
+}
+/// Prune `active` doc/block indices keeping those missing at most `max_missing_bits` from `query`.
+pub fn prune_by_ngram_fuzzy_soa(
+    active: Vec<u32>,
+    ngrams: &[JsonSig512],
+    query: &JsonSig512,
+    max_missing_bits: u32,
+) -> (Vec<u32>, usize) {
+    super::ngram::prune_by_ngram_fuzzy(active, query, max_missing_bits, |i| sig_words_at(ngrams, i))
+}
 pub fn cut_units(files: &[u32], bounds: &[u32], meta: &[DocMeta]) -> Vec<Unit> {
     cut_units_with_gap(files, bounds, meta, u64::from(MAX_EXTENT_GAP))
 }

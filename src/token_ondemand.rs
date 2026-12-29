@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Pull-style `*const u32` Stage-1 On-Demand cursor (`TokenOndemand`) (`std`).
+//! Pull-style `*const u32` Stage-1 On-Demand cursor (`TokenOndemand`) (`#![no_std] + alloc` and `std`).
 //!
 //! Operates directly over [`CompactIndex`] 32-bit token offsets produced by
 //! [`crate::scan_tokens_only_into`] (`s1_tok`), avoiding per-token 64-bit bitmask decoding,
@@ -290,18 +290,18 @@ unsafe fn skip_to_close_ptr(mut tp: *const u32, te: *const u32, dp: *const u8) -
             let pos = *tp as usize;
             tp = tp.add(1);
             let c = *dp.add(pos) | 0x20;
-            if c == b'{' {
+            if c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if c == b'{' {
                 depth += 1;
                 if depth == 4 {
                     (tp, depth) = skip_to_close_deep_ptr(tp, te, dp, depth);
                     if depth == 0 {
                         break;
                     }
-                }
-            } else if c == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
                 }
             }
         }
@@ -399,7 +399,10 @@ impl<'a, 's> TokenOndemand<'a, 's> {
         crate::index_parser::check_doc_bytes(bytes)?;
         json_scan::scan_tokens_only_bytes_into(bytes, &mut scratch.index);
         if scratch.index.end_in_string {
-            return Err(error_at_static(bytes, 0, "Unterminated string"));
+            return Err(crate::index_parser::unterminated_string_error(
+                bytes,
+                &scratch.index,
+            ));
         }
         scratch.index.ensure_utf8_valid(bytes)?;
         Ok(Self::from_index(bytes, &scratch.index, false))
@@ -419,7 +422,10 @@ impl<'a, 's> TokenOndemand<'a, 's> {
         crate::index_parser::check_doc_bytes(bytes)?;
         json_scan::scan_tokens_only_bytes_into(bytes, &mut scratch.index);
         if scratch.index.end_in_string {
-            return Err(error_at_static(bytes, 0, "Unterminated string"));
+            return Err(crate::index_parser::unterminated_string_error(
+                bytes,
+                &scratch.index,
+            ));
         }
         scratch.index.ensure_utf8_valid(bytes)?;
         #[cfg(target_arch = "x86_64")]
@@ -450,7 +456,10 @@ impl<'a, 's> TokenOndemand<'a, 's> {
         let doc = check_doc_len(input)?;
         json_scan::scan_tokens_only_into(doc, &mut scratch.index);
         if scratch.index.end_in_string {
-            return Err(error_at_static(doc, 0, "Unterminated string"));
+            return Err(crate::index_parser::unterminated_string_error(
+                doc,
+                &scratch.index,
+            ));
         }
         Ok(Self::from_index(doc, &scratch.index, false))
     }
@@ -468,7 +477,10 @@ impl<'a, 's> TokenOndemand<'a, 's> {
         let doc = check_doc_len(input)?;
         json_scan::scan_tokens_only_into(doc, &mut scratch.index);
         if scratch.index.end_in_string {
-            return Err(error_at_static(doc, 0, "Unterminated string"));
+            return Err(crate::index_parser::unterminated_string_error(
+                doc,
+                &scratch.index,
+            ));
         }
         #[cfg(target_arch = "x86_64")]
         if crate::detect::bmi2_popcnt() {
@@ -666,6 +678,17 @@ impl<'c, 'a, 's> TokenValue<'c, 'a, 's> {
     #[inline(always)]
     pub(crate) fn tok_ptr(&self) -> *const u32 {
         self.cur_ref().tok_ptr
+    }
+
+    #[inline(always)]
+    pub(crate) fn doc_and_tok(&self) -> (&'a [u8], *const u32, *const u32) {
+        let c = self.cur_ref();
+        (c.doc, c.tok_ptr, c.tok_end)
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn fork_cur_at(&self, tp: *const u32) -> TokenOndemand<'a, 's> {
+        unsafe { self.cur_ref().fork_at(tp) }
     }
 
     /// Borrow a zero-copy `&'a str` directly from the input slice without touching any scratch buffer.
@@ -1210,6 +1233,13 @@ impl Drop for ObjectCursor<'_, '_, '_> {
         if !self.closed {
             self.cur.skip_to_close();
         }
+    }
+}
+
+impl<'c, 'a, 's> ObjectCursor<'c, 'a, 's> {
+    #[inline(always)]
+    pub(crate) fn doc_and_tok(&self) -> (&'a [u8], *const u32, *const u32) {
+        (self.cur.doc, self.cur.tok_ptr, self.cur.tok_end)
     }
 }
 
@@ -2017,6 +2047,11 @@ fn parse_f64_pair_cold(
 }
 
 impl<'c, 'a, 's> ArrayCursor<'c, 'a, 's> {
+    #[inline(always)]
+    pub(crate) fn doc_and_tok(&self) -> (&'a [u8], *const u32, *const u32) {
+        (self.cur.doc, self.cur.tok_ptr, self.cur.tok_end)
+    }
+
     /// Mark this cursor done without skipping remaining tokens on drop (useful on early exit).
     #[inline(always)]
     pub fn abandon(mut self) {
@@ -2463,13 +2498,19 @@ where
         if CHECK_UTF8 {
             json_scan::scan_tokens_only_bytes_into(win_bytes, &mut scratch.index);
             if scratch.index.end_in_string {
-                return Err(cold_err_static(win_bytes, 0, "Unterminated string"));
+                return Err(crate::index_parser::unterminated_string_error(
+                    win_bytes,
+                    &scratch.index,
+                ));
             }
             scratch.index.ensure_utf8_valid(win_bytes)?;
         } else {
             json_scan::scan_tokens_only_into(win_bytes, &mut scratch.index);
             if scratch.index.end_in_string {
-                return Err(cold_err_static(win_bytes, 0, "Unterminated string"));
+                return Err(crate::index_parser::unterminated_string_error(
+                    win_bytes,
+                    &scratch.index,
+                ));
             }
         }
         if scratch.index.tokens.is_empty() {

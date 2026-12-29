@@ -105,6 +105,7 @@ feature_fn! {
     pub fn sse4_2(any(target_arch = "x86_64", target_arch = "x86")) => F_SSE4_2;
     pub fn bmi2_popcnt(any(target_arch = "x86_64", target_arch = "x86")) => F_BMI2_POPCNT;
     pub(crate) fn avx512dq_vl(target_arch = "x86_64") => F_AVX512DQ_VL;
+    pub(crate) fn avx512cd_vl(target_arch = "x86_64") => F_AVX512BW | F_AVX512CD;
     pub fn avx512_json(target_arch = "x86_64") => F_AVX512VBMI2 | F_PCLMULQDQ;
     pub fn sse42_json(any(target_arch = "x86_64", target_arch = "x86")) => F_SSSE3 | F_SSE4_1 | F_SSE4_2;
 }
@@ -213,6 +214,7 @@ mod x86 {
     pub(super) const F_AVX512VPOPCNTDQ: u32 = 1 << 13;
     pub(super) const F_AES: u32 = 1 << 14;
     pub(super) const F_AVX512F: u32 = 1 << 15;
+    pub(super) const F_AVX512CD: u32 = 1 << 16;
     static FEATURES: AtomicU32 = AtomicU32::new(0);
 
     struct RawX86Caps {
@@ -300,6 +302,7 @@ mod x86 {
 
         let avx512f = c.zmm && bit(c.l7_ebx, 16);
         let avx512dq = avx512f && bit(c.l7_ebx, 17);
+        let avx512cd = avx512f && bit(c.l7_ebx, 28);
         let avx512bw = avx512f && bit(c.l7_ebx, 30);
         let avx512vl = avx512f && bit(c.l7_ebx, 31);
         let avx512vbmi = avx512bw && bit(c.l7_ecx, 1);
@@ -327,6 +330,7 @@ mod x86 {
             (vpclmulqdq, F_VPCLMULQDQ),
             (avx512vbmi, F_AVX512VBMI),
             (avx512vpopcntdq, F_AVX512VPOPCNTDQ),
+            (avx512bw && avx512vl && avx512cd, F_AVX512CD),
         ] {
             if cond {
                 bits |= flag;

@@ -27,7 +27,8 @@ pub use ngram::{JsonSig512, build_query512, build_query512_any, build_sig512};
 pub use pack::{
     DEFAULT_BLOCK_BYTES, DEFAULT_PACK_SIZE, DocMeta, MAX_EXTENT_GAP, Manifest, PackHeader,
     PackPlan, PackRecord, UNIT_BYTES, Unit, cut_units, merge_buckets, prune_by_ngram,
-    prune_by_ngram_any_soa, prune_by_ngram_conj_soa,
+    prune_by_ngram_any_soa, prune_by_ngram_conj_soa, prune_by_ngram_fuzzy_soa,
+    prune_by_ngram_quorum_soa,
 };
 pub use prefilter::{
     NibblePrefilter, count_newlines_simd, is_pure_ascii_simd, memchr_byte, memchr_newline,
@@ -505,7 +506,7 @@ mod tests {
                 .unwrap();
             assert_eq!(got_open, exp_conj);
 
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let mm = unsafe { PackStore::open_mmap(&dir).unwrap() }.with_verify_crc(true);
                 let (got_mm, _) = mm
@@ -562,6 +563,85 @@ mod tests {
             assert!(PackStore::open(&dir).is_err());
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn pack_query_quorum_and_fuzzy_zero_false_negatives() {
+            let mut nd = String::new();
+            let mut exp_quorum = Vec::new();
+            let mut exp_fuzzy = Vec::new();
+            for i in 0..320u64 {
+                let p0 = i % 5 == 0;
+                let p1 = i % 7 == 0;
+                let p2 = i % 11 == 0;
+                let p3 = i % 13 == 0;
+                let p4 = i % 17 == 0;
+                let hits = usize::from(p0)
+                    + usize::from(p1)
+                    + usize::from(p2)
+                    + usize::from(p3)
+                    + usize::from(p4);
+                if hits >= 3 {
+                    exp_quorum.push(i);
+                }
+                let svc = if i == 137 {
+                    exp_fuzzy.push(i);
+                    "paymXnts-gateway-prod"
+                } else if i == 251 {
+                    exp_fuzzy.push(i);
+                    "payments-gateway-prod"
+                } else {
+                    "frontend-router-edge"
+                };
+                let _ = writeln!(
+                    nd,
+                    "{{\"id\":{i},\"a\":\"{}\",\"b\":\"{}\",\"c\":\"{}\",\"d\":\"{}\",\"e\":\"{}\",\"svc\":\"{svc}\"}}",
+                    if p0 { "alpha_hit" } else { "none" },
+                    if p1 { "bravo_hit" } else { "none" },
+                    if p2 { "charlie_hit" } else { "none" },
+                    if p3 { "delta_hit" } else { "none" },
+                    if p4 { "echo_hit" } else { "none" },
+                );
+            }
+            let store = bpack(nd.as_bytes(), "perdoc", 0, is_err);
+            let qs = build_query512_any(&[
+                "alpha_hit",
+                "bravo_hit",
+                "charlie_hit",
+                "delta_hit",
+                "echo_hit",
+            ])
+            .unwrap();
+            let (got_q, st_q) = store
+                .query_quorum(&qs, 3, None, |line, _, _| {
+                    let needles = [
+                        "alpha_hit",
+                        "bravo_hit",
+                        "charlie_hit",
+                        "delta_hit",
+                        "echo_hit",
+                    ];
+                    let cnt = needles.iter().filter(|&&n| line.contains(n)).count();
+                    (cnt >= 3)
+                        .then(|| extract_u64_after_key(line.as_bytes(), br#""id":"#))
+                        .flatten()
+                })
+                .unwrap();
+            assert_eq!(got_q, exp_quorum);
+            assert!(st_q.pruned_docs > 250);
+
+            // 1-char substitution affects at most 4 4-grams -> at most 8 signature bit positions.
+            let q_svc = build_query512("payments-gateway-prod").unwrap();
+            let (got_f, st_f) = store
+                .query_fuzzy(&q_svc, 8, None, |line, _, _| {
+                    (line.contains("payments-gateway-prod")
+                        || line.contains("paymXnts-gateway-prod"))
+                    .then(|| extract_u64_after_key(line.as_bytes(), br#""id":"#))
+                    .flatten()
+                })
+                .unwrap();
+            assert_eq!(got_f, exp_fuzzy);
+            assert!(st_f.pruned_docs > 280);
         }
     }
 }

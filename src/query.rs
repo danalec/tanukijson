@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! RFC 6901 JSON Pointer and RFC 9535 JSONPath query support across all `tanukijson` models (`std`).
+//! RFC 6901 JSON Pointer and RFC 9535 JSONPath query support across all `tanukijson` models (`#![no_std] + alloc` and `std`).
 //!
 //! ```rust
 //! use tanukijson::{parse_tape, CompiledJsonPath, QueryError};

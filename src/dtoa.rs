@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Fast shortest-roundtrip IEEE-754 `f64` formatter matching Rust `{v:?}` (`std`).
+//! Fast shortest-roundtrip IEEE-754 `f64` formatter matching Rust `{v:?}` (`#![no_std] + alloc`).
 use crate::numparse::POW10_U64;
 use crate::pow5_table::{POW5_HI, POW5_LO, SMALLEST_POWER};
 /// Fixed-size stores (`16`-byte significand + exponent) require 40 writable bytes past `dst`.

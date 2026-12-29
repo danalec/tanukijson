@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Runtime-dispatched SIMD UTF-8 validation (Keiser-Lemire 3-table lookup) across
-//! `AVX-512BW`, `AVX2`, `NEON`, and 64-bit SWAR ASCII fast-skip.
+//! `AVX-512BW`, `AVX2`, `NEON`, `WASM simd128`, and 64-bit SWAR ASCII fast-skip.
 //!
-//! Also provides internal `Avx512Utf8Checker` and `Avx2Utf8Checker` state machines so Stage 1 (`json_scan`)
-//! can fuse UTF-8 validation directly into its structural token pass without touching
+//! Also provides internal `Avx512Utf8Checker`, `Avx2Utf8Checker`, `NeonUtf8Checker`,
+//! and `WasmUtf8Checker` state machines so Stage 1 (`json_scan`) and `minify`
+//! can fuse UTF-8 validation directly into their structural pass without touching
 //! memory a second time.
 
 use crate::parser::JsonParseError;
@@ -194,7 +195,6 @@ pub(crate) mod x512 {
             let c_e0 = _mm512_set1_epi8(0xE0u8 as i8);
             let c_f0 = _mm512_set1_epi8(0xF0u8 as i8);
             let bit80 = _mm512_set1_epi8(TWO_CONTS as i8);
-
             let (e0, e1) = unsafe {
                 (
                     check_one_512(
@@ -233,7 +233,6 @@ pub(crate) mod x512 {
             let c_e0 = _mm512_set1_epi8(0xE0u8 as i8);
             let c_f0 = _mm512_set1_epi8(0xF0u8 as i8);
             let bit80 = _mm512_set1_epi8(TWO_CONTS as i8);
-
             let e = unsafe {
                 check_one_512(
                     v,
@@ -434,9 +433,95 @@ pub(crate) mod x2 {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-mod neon {
+pub(crate) mod neon {
     use super::*;
     use core::arch::aarch64::*;
+
+    /// Streaming 16/64-byte ARM64 NEON Keiser-Lemire UTF-8 state machine.
+    pub(crate) struct NeonUtf8Checker {
+        prev: uint8x16_t,
+        prev_inc: uint8x16_t,
+        err: uint8x16_t,
+        t_b1_hi: uint8x16_t,
+        t_b1_lo: uint8x16_t,
+        t_b2_hi: uint8x16_t,
+        inc_max: uint8x16_t,
+    }
+
+    impl NeonUtf8Checker {
+        #[inline(always)]
+        pub(crate) unsafe fn new() -> Self {
+            unsafe {
+                let z = vdupq_n_u8(0);
+                Self {
+                    prev: z,
+                    prev_inc: z,
+                    err: z,
+                    t_b1_hi: vld1q_u8(TBL_B1_HI.as_ptr()),
+                    t_b1_lo: vld1q_u8(TBL_B1_LO.as_ptr()),
+                    t_b2_hi: vld1q_u8(TBL_B2_HI.as_ptr()),
+                    inc_max: vld1q_u8(INCOMPLETE_16.as_ptr()),
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn feed_ascii(&mut self) {
+            unsafe {
+                let z = vdupq_n_u8(0);
+                self.err = vorrq_u8(self.err, self.prev_inc);
+                self.prev_inc = z;
+                self.prev = z;
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn check_block(&mut self, cur: uint8x16_t) {
+            unsafe {
+                step_neon(
+                    cur,
+                    &mut self.prev,
+                    &mut self.prev_inc,
+                    &mut self.err,
+                    self.t_b1_hi,
+                    self.t_b1_lo,
+                    self.t_b2_hi,
+                    self.inc_max,
+                );
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn feed_quad_ptr(&mut self, p: *const u8) -> bool {
+            unsafe {
+                let (v0, v1, v2, v3) = (
+                    vld1q_u8(p),
+                    vld1q_u8(p.add(16)),
+                    vld1q_u8(p.add(32)),
+                    vld1q_u8(p.add(48)),
+                );
+                let any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+                if vmaxvq_u8(any) < 0x80 {
+                    self.feed_ascii();
+                    false
+                } else {
+                    self.check_block(v0);
+                    self.check_block(v1);
+                    self.check_block(v2);
+                    self.check_block(v3);
+                    true
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn finish_ok(mut self) -> bool {
+            unsafe {
+                self.err = vorrq_u8(self.err, self.prev_inc);
+                vmaxvq_u8(self.err) == 0
+            }
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -474,33 +559,19 @@ mod neon {
 
     pub(super) unsafe fn validate_neon(bytes: &[u8]) -> bool {
         unsafe {
-            let mut prev = vdupq_n_u8(0);
-            let mut prev_inc = vdupq_n_u8(0);
-            let mut err = vdupq_n_u8(0);
-            let t_b1_hi = vld1q_u8(TBL_B1_HI.as_ptr());
-            let t_b1_lo = vld1q_u8(TBL_B1_LO.as_ptr());
-            let t_b2_hi = vld1q_u8(TBL_B2_HI.as_ptr());
-            let inc_max = vld1q_u8(INCOMPLETE_16.as_ptr());
-
+            let mut ck = NeonUtf8Checker::new();
             let (ptr, len) = (bytes.as_ptr(), bytes.len());
             let mut at = 0usize;
+            while at + 64 <= len {
+                let _ = ck.feed_quad_ptr(ptr.add(at));
+                at += 64;
+            }
             while at + 16 <= len {
                 let cur = vld1q_u8(ptr.add(at));
                 if vmaxvq_u8(cur) < 0x80 {
-                    err = vorrq_u8(err, prev_inc);
-                    prev_inc = vdupq_n_u8(0);
-                    prev = vdupq_n_u8(0);
+                    ck.feed_ascii();
                 } else {
-                    step_neon(
-                        cur,
-                        &mut prev,
-                        &mut prev_inc,
-                        &mut err,
-                        t_b1_hi,
-                        t_b1_lo,
-                        t_b2_hi,
-                        inc_max,
-                    );
+                    ck.check_block(cur);
                 }
                 at += 16;
             }
@@ -509,23 +580,150 @@ mod neon {
                 core::ptr::copy_nonoverlapping(ptr.add(at), tail.as_mut_ptr(), len - at);
                 let cur = vld1q_u8(tail.as_ptr());
                 if vmaxvq_u8(cur) < 0x80 {
-                    err = vorrq_u8(err, prev_inc);
-                    prev_inc = vdupq_n_u8(0);
+                    ck.feed_ascii();
                 } else {
-                    step_neon(
-                        cur,
-                        &mut prev,
-                        &mut prev_inc,
-                        &mut err,
-                        t_b1_hi,
-                        t_b1_lo,
-                        t_b2_hi,
-                        inc_max,
-                    );
+                    ck.check_block(cur);
                 }
             }
-            err = vorrq_u8(err, prev_inc);
-            vmaxvq_u8(err) == 0
+            ck.finish_ok()
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod wasm {
+    use super::*;
+    use core::arch::wasm32::*;
+
+    /// Streaming 16/64-byte WebAssembly `simd128` Keiser-Lemire UTF-8 state machine.
+    pub(crate) struct WasmUtf8Checker {
+        prev: v128,
+        prev_inc: v128,
+        err: v128,
+        t_b1_hi: v128,
+        t_b1_lo: v128,
+        t_b2_hi: v128,
+        inc_max: v128,
+    }
+
+    impl WasmUtf8Checker {
+        #[inline(always)]
+        pub(crate) unsafe fn new() -> Self {
+            unsafe {
+                let z = u8x16_splat(0);
+                Self {
+                    prev: z,
+                    prev_inc: z,
+                    err: z,
+                    t_b1_hi: v128_load(TBL_B1_HI.as_ptr() as _),
+                    t_b1_lo: v128_load(TBL_B1_LO.as_ptr() as _),
+                    t_b2_hi: v128_load(TBL_B2_HI.as_ptr() as _),
+                    inc_max: v128_load(INCOMPLETE_16.as_ptr() as _),
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn feed_ascii(&mut self) {
+            let z = u8x16_splat(0);
+            self.err = v128_or(self.err, self.prev_inc);
+            self.prev_inc = z;
+            self.prev = z;
+        }
+
+        #[inline(always)]
+        pub(crate) fn check_block(&mut self, cur: v128) {
+            let prev1 =
+                i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+                    self.prev, cur,
+                );
+            let prev2 =
+                i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
+                    self.prev, cur,
+                );
+            let prev3 =
+                i8x16_shuffle::<13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28>(
+                    self.prev, cur,
+                );
+
+            let mask_0f = u8x16_splat(0x0F);
+            let p1_hi = u8x16_shr(prev1, 4);
+            let p1_lo = v128_and(prev1, mask_0f);
+            let c_hi = u8x16_shr(cur, 4);
+
+            let sc = v128_and(
+                v128_and(
+                    u8x16_swizzle(self.t_b1_hi, p1_hi),
+                    u8x16_swizzle(self.t_b1_lo, p1_lo),
+                ),
+                u8x16_swizzle(self.t_b2_hi, c_hi),
+            );
+            let must23 = v128_or(
+                u8x16_sub_sat(prev2, u8x16_splat(0xDF)),
+                u8x16_sub_sat(prev3, u8x16_splat(0xEF)),
+            );
+            let must23_80 = v128_and(u8x16_gt(must23, u8x16_splat(0)), u8x16_splat(TWO_CONTS));
+            self.err = v128_or(self.err, v128_xor(sc, must23_80));
+            self.prev = cur;
+            self.prev_inc = u8x16_sub_sat(cur, self.inc_max);
+        }
+
+        #[inline(always)]
+        pub(crate) fn feed_quad(&mut self, v0: v128, v1: v128, v2: v128, v3: v128) -> bool {
+            let any = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+            if u8x16_bitmask(any) == 0 {
+                self.feed_ascii();
+                false
+            } else {
+                self.check_block(v0);
+                self.check_block(v1);
+                self.check_block(v2);
+                self.check_block(v3);
+                true
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn finish_ok(self) -> bool {
+            !v128_any_true(v128_or(self.err, self.prev_inc))
+        }
+    }
+
+    pub(super) unsafe fn validate_wasm(bytes: &[u8]) -> bool {
+        unsafe {
+            let mut ck = WasmUtf8Checker::new();
+            let (ptr, len) = (bytes.as_ptr(), bytes.len());
+            let mut at = 0usize;
+            while at + 64 <= len {
+                let (v0, v1, v2, v3) = (
+                    v128_load(ptr.add(at) as _),
+                    v128_load(ptr.add(at + 16) as _),
+                    v128_load(ptr.add(at + 32) as _),
+                    v128_load(ptr.add(at + 48) as _),
+                );
+                let _ = ck.feed_quad(v0, v1, v2, v3);
+                at += 64;
+            }
+            while at + 16 <= len {
+                let cur = v128_load(ptr.add(at) as _);
+                if u8x16_bitmask(cur) == 0 {
+                    ck.feed_ascii();
+                } else {
+                    ck.check_block(cur);
+                }
+                at += 16;
+            }
+            if at < len {
+                let mut tail = [0u8; 16];
+                core::ptr::copy_nonoverlapping(ptr.add(at), tail.as_mut_ptr(), len - at);
+                let cur = v128_load(tail.as_ptr() as _);
+                if u8x16_bitmask(cur) == 0 {
+                    ck.feed_ascii();
+                } else {
+                    ck.check_block(cur);
+                }
+            }
+            ck.finish_ok()
         }
     }
 }
@@ -550,13 +748,14 @@ fn validate_swar(bytes: &[u8]) -> bool {
     core::str::from_utf8(&bytes[at..]).is_ok()
 }
 
-/// Fast runtime-dispatched SIMD UTF-8 check (`AVX-512BW` / `AVX2` / `NEON` / SWAR).
+/// Fast runtime-dispatched SIMD UTF-8 check (`AVX-512BW` / `AVX2` / `NEON` / `WASM simd128` / SWAR).
 #[inline]
 pub fn validate_utf8(bytes: &[u8]) -> bool {
     crate::dispatch_arch! {
         avx512(true) => unsafe { x512::validate_avx512(bytes) },
         avx2(true) => unsafe { x2::validate_avx2(bytes) },
         neon(true) => unsafe { neon::validate_neon(bytes) },
+        wasm(true) => unsafe { wasm::validate_wasm(bytes) },
         scalar => validate_swar(bytes),
     }
 }

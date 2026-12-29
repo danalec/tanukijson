@@ -5,12 +5,13 @@ use super::mask::JsonMask;
 use super::ngram::{JsonSig512, build_sig512_with_flags};
 use super::pack::{
     DEFAULT_PACK_SIZE, DocMeta, Manifest, PackHeader, PackPlan, PackRecord, UNIT_BYTES, crc32_ieee,
-    merge_buckets, prune_by_ngram_any_soa, prune_by_ngram_conj_soa,
+    merge_buckets, prune_by_ngram_any_soa, prune_by_ngram_conj_soa, prune_by_ngram_fuzzy_soa,
+    prune_by_ngram_quorum_soa,
 };
 use super::prefilter::{NibblePrefilter, is_pure_ascii_simd, memchr_newline, memrchr_newline};
 use crate::index_parser::ParserScratch;
 use crate::mmap::{BoundedFilePool, read_exact_at};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::mmap::{MmapAdvice, MmapBuf};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -851,13 +852,13 @@ enum PackBackend {
         filenames: Vec<String>,
         pool: BoundedFilePool,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Mmap {
         maps: Vec<MmapBuf>,
     },
 }
 
-/// Indexed Tesla Valve pack store backed by in-memory blobs, lazy disk files, or POSIX `mmap`.
+/// Indexed Tesla Valve pack store backed by in-memory blobs, lazy disk files, or OS `mmap`.
 #[derive(Clone, Debug)]
 pub struct PackStore {
     manifest: Manifest,
@@ -958,7 +959,7 @@ impl PackStore {
     /// # Safety
     /// Caller must ensure underlying `.tvj` files in `dir` are immutable and never truncated
     /// while the returned [`PackStore`] (or any clone) is alive.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub unsafe fn open_mmap(dir: impl AsRef<Path>) -> Result<Self, PackError> {
         let dir = dir.as_ref();
         let manifest = load_manifest(dir)?;
@@ -1011,7 +1012,7 @@ impl PackStore {
                         .ok_or_else(|| PackError::new("missing pack blob"))?;
                     validate_pack_bytes(rec, blob)?;
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 PackBackend::Mmap { maps } => {
                     let map = maps
                         .get(p_idx)
@@ -1044,8 +1045,7 @@ impl PackStore {
 
     fn execute_plan<T, F: FnMut(&[u8], bool, &DocMeta, &mut Option<ParserScratch>, &mut Vec<T>)>(
         &self,
-        query_sigs: &[JsonSig512],
-        conj: bool,
+        mode: PruneMode<'_>,
         process_doc: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
         #[cfg(all(
@@ -1059,15 +1059,14 @@ impl PackStore {
                 F: FnMut(&[u8], bool, &DocMeta, &mut Option<ParserScratch>, &mut Vec<T>),
             >(
                 store: &PackStore,
-                query_sigs: &[JsonSig512],
-                conj: bool,
+                mode: PruneMode<'_>,
                 process_doc: F,
             ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-                store.execute_plan_core(query_sigs, conj, process_doc)
+                store.execute_plan_core(mode, process_doc)
             }
-            return unsafe { run_avx2(self, query_sigs, conj, process_doc) };
+            return unsafe { run_avx2(self, mode, process_doc) };
         }
-        self.execute_plan_core(query_sigs, conj, process_doc)
+        self.execute_plan_core(mode, process_doc)
     }
 
     #[inline(always)]
@@ -1076,8 +1075,7 @@ impl PackStore {
         F: FnMut(&[u8], bool, &DocMeta, &mut Option<ParserScratch>, &mut Vec<T>),
     >(
         &self,
-        query_sigs: &[JsonSig512],
-        conj: bool,
+        mode: PruneMode<'_>,
         mut process_doc: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
         for p in &self.manifest.packs {
@@ -1086,7 +1084,7 @@ impl PackStore {
         let n_backend_packs = match self.backend.as_ref() {
             PackBackend::InMemory(p) => p.len(),
             PackBackend::DiskFile { filenames, .. } => filenames.len(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             PackBackend::Mmap { maps } => maps.len(),
         };
         if n_backend_packs < self.manifest.packs.len() {
@@ -1106,10 +1104,15 @@ impl PackStore {
             .filter(|(_, d)| !d.is_deleted() && !d.is_empty())
             .map(|(i, _)| i as u32)
             .collect();
-        let (mut kept, pruned_docs) = if conj {
-            prune_by_ngram_conj_soa(active, &self.manifest.ngrams, query_sigs)
-        } else {
-            prune_by_ngram_any_soa(active, &self.manifest.ngrams, query_sigs)
+        let (mut kept, pruned_docs) = match mode {
+            PruneMode::Any(qs) => prune_by_ngram_any_soa(active, &self.manifest.ngrams, qs),
+            PruneMode::Conj(qs) => prune_by_ngram_conj_soa(active, &self.manifest.ngrams, qs),
+            PruneMode::Quorum(qs, min_k) => {
+                prune_by_ngram_quorum_soa(active, &self.manifest.ngrams, qs, min_k)
+            }
+            PruneMode::Fuzzy(q, max_miss) => {
+                prune_by_ngram_fuzzy_soa(active, &self.manifest.ngrams, q, max_miss)
+            }
         };
         if kept.is_empty() {
             return Ok((
@@ -1127,7 +1130,7 @@ impl PackStore {
         // DiskFile amortizes pread latency over ~8 KiB.
         let alpha_gap: u64 = match self.backend.as_ref() {
             PackBackend::InMemory(_) => 0,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             PackBackend::Mmap { .. } => 64,
             PackBackend::DiskFile { .. } => 8 * 1024,
         };
@@ -1234,7 +1237,7 @@ impl PackStore {
                     .get(p_idx)
                     .and_then(|b| b.get(unit_off..unit_end))
                     .ok_or_else(|| PackError::new("pack unit exceeds blob length"))?,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 PackBackend::Mmap { maps } => maps
                     .get(p_idx)
                     .and_then(|b| b.get(unit_off..unit_end))
@@ -1288,14 +1291,13 @@ impl PackStore {
         )
     }
 
-    fn query_with<T, F: FnMut(&str, &DocMeta, &mut ParserScratch) -> Option<T>>(
+    fn query_mode<T, F: FnMut(&str, &DocMeta, &mut ParserScratch) -> Option<T>>(
         &self,
-        query_sigs: &[JsonSig512],
-        conj: bool,
+        mode: PruneMode<'_>,
         prefilter: Option<&NibblePrefilter>,
         mut per_doc: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-        self.execute_plan(query_sigs, conj, |slice, unit_ascii, meta, scratch, out| {
+        self.execute_plan(mode, |slice, unit_ascii, meta, scratch, out| {
             if prefilter.is_none_or(|pf| pf.matches(slice))
                 && let Some(text) = decode_doc_str(slice, meta, unit_ascii)
             {
@@ -1313,7 +1315,7 @@ impl PackStore {
         prefilter: Option<&NibblePrefilter>,
         per_doc: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-        self.query_with(query_sigs, false, prefilter, per_doc)
+        self.query_mode(PruneMode::Any(query_sigs), prefilter, per_doc)
     }
 
     pub fn query_conj<T, F: FnMut(&str, &DocMeta, &mut ParserScratch) -> Option<T>>(
@@ -1322,7 +1324,40 @@ impl PackStore {
         prefilter: Option<&NibblePrefilter>,
         per_doc: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-        self.query_with(query_sigs, true, prefilter, per_doc)
+        self.query_mode(PruneMode::Conj(query_sigs), prefilter, per_doc)
+    }
+
+    /// Quorum `.tvj` query pruning documents via 64-lane vertical `CSA64` Carry-Save sieving:
+    /// inspects only documents matching **at least `min_matched`** out of `query_sigs.len()`
+    /// 512-bit query signatures.
+    pub fn query_quorum<T, F: FnMut(&str, &DocMeta, &mut ParserScratch) -> Option<T>>(
+        &self,
+        query_sigs: &[JsonSig512],
+        min_matched: usize,
+        prefilter: Option<&NibblePrefilter>,
+        per_doc: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        self.query_mode(
+            PruneMode::Quorum(query_sigs, min_matched),
+            prefilter,
+            per_doc,
+        )
+    }
+
+    /// Error-tolerant / fuzzy `.tvj` query pruning documents missing at most `max_missing_bits`
+    /// out of `query_sig`'s 512-bit trigram positions.
+    pub fn query_fuzzy<T, F: FnMut(&str, &DocMeta, &mut ParserScratch) -> Option<T>>(
+        &self,
+        query_sig: &JsonSig512,
+        max_missing_bits: u32,
+        prefilter: Option<&NibblePrefilter>,
+        per_doc: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        self.query_mode(
+            PruneMode::Fuzzy(query_sig, max_missing_bits),
+            prefilter,
+            per_doc,
+        )
     }
 
     pub fn block_query<T, F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>>(
@@ -1338,14 +1373,13 @@ impl PackStore {
         )
     }
 
-    fn block_query_with<T, F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>>(
+    fn block_query_mode<T, F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>>(
         &self,
-        query_sigs: &[JsonSig512],
-        conj: bool,
+        mode: PruneMode<'_>,
         mask: Option<&JsonMask>,
         mut per_line: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-        self.execute_plan(query_sigs, conj, |slice, unit_ascii, meta, scratch, out| {
+        self.execute_plan(mode, |slice, unit_ascii, meta, scratch, out| {
             if let Some(m) = mask {
                 m.for_each_matching_line(slice, |line, hit| {
                     if let Some(text) = decode_doc_str(line, meta, unit_ascii) {
@@ -1372,7 +1406,7 @@ impl PackStore {
         mask: Option<&JsonMask>,
         per_line: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-        self.block_query_with(query_sigs, false, mask, per_line)
+        self.block_query_mode(PruneMode::Any(query_sigs), mask, per_line)
     }
 
     pub fn block_query_conj<T, F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>>(
@@ -1381,6 +1415,48 @@ impl PackStore {
         mask: Option<&JsonMask>,
         per_line: F,
     ) -> Result<(Vec<T>, PackQueryStats), PackError> {
-        self.block_query_with(query_sigs, true, mask, per_line)
+        self.block_query_mode(PruneMode::Conj(query_sigs), mask, per_line)
     }
+
+    /// Quorum NDJSON block query keeping blocks matching at least `min_matched` out of
+    /// `query_sigs.len()` 512-bit query signatures via 64-lane vertical `CSA64` sieving.
+    pub fn block_query_quorum<
+        T,
+        F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>,
+    >(
+        &self,
+        query_sigs: &[JsonSig512],
+        min_matched: usize,
+        mask: Option<&JsonMask>,
+        per_line: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        self.block_query_mode(PruneMode::Quorum(query_sigs, min_matched), mask, per_line)
+    }
+
+    /// Error-tolerant / fuzzy NDJSON block query keeping blocks missing at most `max_missing_bits`
+    /// out of `query_sig`'s 512-bit trigram positions.
+    pub fn block_query_fuzzy<
+        T,
+        F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>,
+    >(
+        &self,
+        query_sig: &JsonSig512,
+        max_missing_bits: u32,
+        mask: Option<&JsonMask>,
+        per_line: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        self.block_query_mode(
+            PruneMode::Fuzzy(query_sig, max_missing_bits),
+            mask,
+            per_line,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PruneMode<'a> {
+    Any(&'a [JsonSig512]),
+    Conj(&'a [JsonSig512]),
+    Quorum(&'a [JsonSig512], usize),
+    Fuzzy(&'a JsonSig512, u32),
 }

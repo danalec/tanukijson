@@ -296,7 +296,7 @@ impl StringIndex {
     pub(crate) fn lookup(&self, hash: u64, probe: &str, strings: &[String]) -> Option<usize> {
         self.lookup_with(hash, probe.as_bytes(), |i| strings[i].as_bytes())
     }
-    #[cfg(all(test, feature = "dom"))]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn insert(&mut self, hash: u64, index: usize) {
         if (self.len + 1) > (self.cap * 7) / 8 {

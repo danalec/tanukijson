@@ -189,19 +189,26 @@ Allocations (`alloc` / `peak-live`, MB) remain identical (`0.0 MB` alloc / `0.0 
 - **`[E5]` Lazy Cracking on `400000` docs (`46.40 MB` raw):** crack 2 cols (`/status`, `/id`) `5.66 ms` (`50` blobs), `query_lazy()` **`0.02 ms`**.
 - **`[E6]` Hot Tail Append:** append `0.002 ms`, hybrid query (stripes + hot tail) **`0.02 ms`**, `matched=2001` (`hot_tail_rows=2`).
 
-### `graph_bench` (`tanukijson::graph`, default `bpath-simd v0.2.0` vs portable `bpath v0.2.0`)
+### `graph_bench` (`tanukijson::graph`, default `bpath-simd v0.3.0` vs portable `bpath v0.3.0`)
 
-**`bpath-simd v0.2.0` (default `graph-simd`, `kernel: avx512`):**
+**`bpath-simd v0.3.0` (default `graph-simd`, `kernel: avx512`):**
 
 - Grid NDJSON (`50176` nodes, `99904` undirected edges, `2.72 MiB`): zero-DOM Venturi -> `CsrGraph` **`4.70 ms`** (**`579.04 MB/s`**), `199808` CSR arcs; `shortest_path (0 -> 50175)` **`1.266 ms/query`** (`cost = 12755`); `shortest_path_bidirectional (0 -> 50175)` `1.411 ms/query`; `Landmarks(16)` build `80.63 ms`, **`ALT` `0.070 ms/query`**, **`Bi-ALT` `0.035 ms/query`** (**`36.2x` faster than Dijkstra**); **`CompactGraph` (`f32` 8 B/arc)** **`1.72 MiB` vs `3.24 MiB` CSR** (`-46.9%` RAM), `sp` `2.967 ms`, `sssp` **`1.093 ms`**; `turns` `12.505 ms` (`cost = 12758`), `time-dependent FIFO` `5.242 ms` (`arr = 16437.7`); `driving_distance (budget=800)` **`0.025 ms/query`** (`983` nodes settled); `k_nearest (k=500)` **`0.010 ms/query`**; `voronoi (64 seeds, full 50k graph)` **`1.491 ms/query`** (`dial2`); `voronoi_into (64 seeds, zero-alloc SoA)` `1.738 ms/query` (`dial2`); `od_cost_matrix_par (64x64 = 4096 pairs, budget=4000)` **`9.01 ms`** (`1536` reachable).
 - GeoJSON `FeatureCollection` (`0.43 MiB`, `10000` nodes, `39600` arcs): ingest **`2.54 ms`**, route **`0.185 ms`**, `geo_astar` `0.775 ms` (`21087 m`, `199` hops).
-- Tesla Voronoi Auto-Clustering (`40k` docs, `3.63 MiB`, `1/200` rare needle, `59` Voronoi clusters): unclustered build `2.87 ms`, query `0.160 ms`, `hits=200`, pruned `0/58` blocks, read `3.63 MiB`; auto-Voronoi build `17.88 ms`, query **`0.056 ms`** (**`2.86x`** vs unclustered), `hits=200`, pruned **`54/77`** blocks, read **`1.40 MiB`** (`-61.4%` I/O).
+- Tesla Voronoi Auto-Clustering (`40k` docs, `3.63 MiB`, `1/200` rare needle, `59` Voronoi clusters): unclustered build `2.87 ms`, query `0.160 ms`, `hits=200`, pruned `0/58` blocks, read `3.63 MiB`; auto-Voronoi build **`16.90 ms`** (`AVX-512BW` Gray64 + `radix_sort_u64_u32` + 4-slot `AVX-512 VPOPCNTDQ` ring), query **`0.056 ms`** (**`2.86x`** vs unclustered), `hits=200`, pruned **`54/77`** blocks, read **`1.40 MiB`** (`-61.4%` I/O).
+- Distilled `bpath-rs v0.5.0` Wave 1 upgrades (interleaved bare-metal A/B on `CachyOS` Zen 4): `SelectionMask::count_ones` (`csa64_popcnt_words` `AVX-512 VPOPCNTDQ`) **`5.66x`** (`1T`); `Landmarks(16)` build **`4.85x`** (`125.25 ms` -> **`25.80 ms`** MT, **`2.09x`** 1T, **`6.13 MiB`** `-50%` symmetric RAM) with `ALT` **`0.026 ms/query`** & `Bi-ALT` **`0.033 ms/query`**; `VenturiStore DictStr -> CsrGraph` **`2.88x`** (`3.45 ms` -> **`1.20 ms`**); `VenturiStore::top_k_u64` (`200k` rows, `k=25`) **`2.54x`** (`0.744 ms` -> **`0.293 ms`**); `Named String NDJSON -> CsrGraph` **`2.37x`** (`10.27 ms` -> **`4.33 ms`**); `VenturiStore RawStr -> CsrGraph` **`1.52x`** (`5.02 ms` -> **`3.31 ms`**); `GeoJSON HaversineInt -> CsrGraph` **`1.39x`** (`3.15 ms` -> **`2.26 ms`**); plus `fps_waypoints(16)` (`14.67–16.19 ms`), deterministic parallel `brandes_betweenness` (`64` seeds, `R=3000`: `24.37–29.16 ms`), `tesla_valve_graph + diodicity` (`6.84–10.81 ms`, `3.46x` ratio), and `venturi_throat_join` (`22.81–25.97 ms`).
+- Distilled `bpath-rs` Wave 2 upgrades (bare-metal `CachyOS` `Linux 7.4.0-6-cachyos`, Zen 4 `AVX-512`):
+  - **Venturi `CSA64` Quorum Sieve (`SelectionMask::quorum_at_least`, `262,144` rows × `16` predicates, `>= 10`):** **`0.092 ms` vs `5.122 ms` scalar (`55.9x` speedup)** (`hits=60,252`), plus zero-false-negative Tesla `.tvj` `PackStore::{block_query_quorum, block_query_fuzzy}` block pruning (`AVX-512 VPOPCNTDQ` `_mm512_andnot_si512` `sig512_missing_bits_words`).
+  - **Dynamic $O(1)$ Street Closure + `Bi-ALT` (`close_undirected_edge` / `set_undirected_edge_weight`):** **`0.048 ms/step` (`0 ns` CSR & `Landmarks` rebuild, `cost=12755`)** vs `53.89 ms` full CSR + `Landmarks(16)` rebuild (**`1,112x` speedup**), with 64-lane incremental `set_undirected_edge_weight_with_landmarks` repair on weight decreases.
+  - **Zero-Alloc `WorkerPool` Batch SSSP, $k$-NN CSR, `SignedJsonGraph` & Theorem-52 Hub-Rendezvous:** `solve_batch_into` (`16 × 50,176` vertices) **`5.01–7.57 ms`** (`f64`) / **`7.72–8.44 ms`** (`CompactGraph f32`); `knn_csr` (`128 × 16`, `nnz=2,048`) **`0.61–0.71 ms`**; `SignedJsonGraph` (`5,000` vertices with negative-weight arcs, SLF SPFA potentials + Johnson reweighting) **`0.74–1.20 ms` build** & **`0.313–0.341 ms` exact signed shortest path** (`cost=614.0`); L1-streamed parallel `od_cost_matrix_rendezvous_into` (`64×64`, `R=4000`, `1,536` reachable pairs, `28.04 ms` vs `23.86 ms` unilateral on 2D grid — designed for sparse COO `od_rendezvous_sparse` on asymmetric / high-branching JSON graphs without materializing `|S| × |T|`).
+  - **Constrained & Combinatorial Solvers:** scale-calibrated `tesla_valve_calibrated_graph` + automatic radial `route_tesla_escape`, 1-pass dual-attribute NDJSON `from_ndjson_dual_edges*` + adaptive Bi-MitM `shortest_path_rcspp` & callback-driven lazy `implicit_bidir_rcspp`, `HorizonVPAWS` capacitated/edge-disjoint multi-flow routing (`route_capacitated_flows_vpaws`, `route_disjoint_paths_vpaws`), and algebraic `MicroCDCL` (`3-XOR` Gaussian elimination + `AND`-gate congruence + `1-UIP` + cardinality totalizers).
 
-**`bpath v0.2.0` (`--no-default-features --features graph`, portable, `kernel: portable`):**
+**`bpath v0.3.0` (`--no-default-features --features graph`, portable, `kernel: portable`):**
 
 - Grid NDJSON: zero-DOM Venturi -> `CsrGraph` `5.63 ms` (`483.14 MB/s`), `199808` CSR arcs; `shortest_path (0 -> 50175)` `1.336 ms/query` (`cost = 12755`); `shortest_path_bidirectional` `1.367 ms/query`; `Landmarks(16)` build `73.06 ms`, `ALT` `0.069 ms/query`, **`Bi-ALT` `0.036 ms/query`**; `CompactGraph` (`1.72 MiB` vs `3.24 MiB` CSR) `sp` `2.477 ms`, `sssp` `1.092 ms`; `turns` `12.903 ms`, `time-dependent FIFO` `5.060 ms`; `driving_distance (budget=800)` `0.027 ms/query`; `k_nearest (k=500)` `0.012 ms/query`; `voronoi (64 seeds)` `1.566 ms/query`; `voronoi_into (64 seeds, zero-alloc SoA)` **`1.220 ms/query`**; `od_cost_matrix_par` `9.00 ms` (`1536` reachable).
 - GeoJSON `FeatureCollection` (`0.43 MiB`, `10000` nodes, `39600` arcs): ingest `3.19 ms`, route `0.302 ms`, `geo_astar` `1.395 ms` (`21087 m`, `199` hops).
 - Tesla Voronoi Auto-Clustering: unclustered build `3.75 ms`, query `0.350 ms`; auto-Voronoi build `25.74 ms`, query **`0.086 ms`** (**`4.07x`** vs unclustered), `hits=200`, pruned `54/77` blocks, read `1.40 MiB` (`-61.4%` I/O).
+- Wave 2 portable (`kernel: portable`): Venturi `CSA64` quorum (`262k × 16`, `>= 10`) **`0.071–0.083 ms` vs `3.778–4.108 ms` scalar (`49.6–53.4x`)**; Dynamic $O(1)$ closure + `Bi-ALT` **`0.062–0.073 ms/step`** vs `58.83–59.03 ms` full rebuild (**`813–956x`**); `solve_batch` (`16×50k`) `5.61 ms` (`f64`) / `6.22 ms` (`Compact f32`); `knn_csr` (`128×16`) **`0.49–0.69 ms`**; `SignedJsonGraph` (`5k`) **`0.76–1.10 ms` build**, **`0.262–0.340 ms` route**.
 
 ## Reproduce vs simdjson on Your Machine
 
@@ -219,7 +226,7 @@ cargo run --release --example codec_bench
 cargo run --release --example json_bench
 cargo run --release --example tesla_bench     # TANUKIJSON_ABLATE_{NGRAM,MASK,CLUSTER}=1
 cargo run --release --example venturi_bench
-cargo run --release --example graph_bench     # default graph-simd (bpath-simd v0.2.0)
+cargo run --release --example graph_bench     # default graph-simd (bpath-simd v0.3.0)
 cargo run --release --example graph_bench --no-default-features --features graph
 ```
 
@@ -227,7 +234,7 @@ cargo run --release --example graph_bench --no-default-features --features graph
 
 - **CPU backend naming:** `"icelake"` in `simdjson` output is `simdjson`'s internal name for its AVX-512BW/VBMI2/VPCLMULQDQ implementation, which it selects at runtime on AMD Zen 4 and Zen 5 CPUs as well as Intel Ice Lake+.
 - **Cross-TU inlining parity:** `simdjson_ref` builds in single-TU unity mode (`-DBENCH_INCLUDE_SIMDJSON_CPP`, `-O3 -march=native`) to match Rust's `lto = "thin", codegen-units = 1`.
-- **UTF-8 validation (`&[u8]` vs `&str`):** `tanuki_ref` measures UTF-8-validated `&[u8]` entry points (`parse_tape_bytes_into`, `minify_bytes_checked_into`, `TokenOndemand::from_bytes`, `LazyOndemand::from_bytes`) as primary apples-to-apples columns alongside pre-validated `&str` columns (`*_str`), and separates full Stage-1 token indexing (`s1_tok_u8`) from bitmask-only scanning (`s1_slim`). The Keiser-Lemire `AVX-512BW` / `AVX2` / `NEON` / 64-bit SWAR UTF-8 state machine is fused directly into Stage 1 (`json_scan`), so `&[u8]` entry points validate UTF-8 in the same pass as structural tokenization.
+- **UTF-8 validation (`&[u8]` vs `&str`):** `tanuki_ref` measures UTF-8-validated `&[u8]` entry points (`parse_tape_bytes_into`, `minify_bytes_checked_into`, `TokenOndemand::from_bytes`, `LazyOndemand::from_bytes`) as primary apples-to-apples columns alongside pre-validated `&str` columns (`*_str`), and separates full Stage-1 token indexing (`s1_tok_u8`) from bitmask-only scanning (`s1_slim`). The Keiser-Lemire `AVX-512BW` / `AVX2` / `NEON` / `WASM simd128` / 64-bit SWAR UTF-8 state machine is fused directly into Stage 1 (`json_scan`), so `&[u8]` entry points validate UTF-8 in the same pass as structural tokenization.
 - **Equal-thread pools:** Both binaries accept `--threads N` and benchmark persistent pre-warmed worker pools with pre-allocated per-worker parser state (`od_pool_mt` vs `tok_pool_mt_u8`) in addition to 1T baselines and `simdjson`'s built-in 2-thread `iterate_many` pipeline (`2t_pipe`).
 - **Separated workload classes:** Suite 5 separates (A) full raw-JSON parsing of every line (`N5_PARSER`), (B) Tesla streaming byte-pattern prefiltering (`N5_TESLA_STREAM`) and indexed `.tvj` packs (`N5_TESLA_PACK`, reporting `build_ms` and `read_pct` explicitly), (C) Venturi Tier 2 pre-ingested columnar queries (`N5_VENTURI_T2`, reporting one-time `ingest_ms` explicitly), (D) Tesla-Venturi hybrid queries (`N5_TESLA_VENTURI`, comparing full-JSON parser parity `hyb_tok` vs `simdjson` `N5_HYBRID` separately from Tesla streaming `hyb_tesla`, `VenturiStore` columnar hybrid `hyb_tv_store`, and lazy cracking `open_lazy`), and (E) `AdaptiveQuery` (`N5_ADAPTIVE`: Rule 0 `AutoFormat` JSONC fallback -> `StreamVault` -> 64-line L1 pilot -> `TeslaDiode` vs `VenturiLaminar`).
 
@@ -235,7 +242,7 @@ cargo run --release --example graph_bench --no-default-features --features graph
 
 - **OS / CPU:** `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`), `AMD Ryzen 7 255 w/ Radeon 780M Graphics` (`5` cores / `10` logical CPUs, runtime-dispatched x86_64 AVX-512BW/VBMI2/VPCLMULQDQ, `tmpfs` `/tmp`)
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `release` profile (`lto = "thin"`, `codegen-units = 1`), `RUSTFLAGS="-C target-cpu=native"`
-- **Source Footprint (`src/**/*.rs`):** `45` files, `53158` LOC
+- **Source Footprint (`src/**/*.rs`):** `48` files, `74074` LOC
 - **Commands:**
   ```bash
   ./scripts/bench-vs-simdjson.sh

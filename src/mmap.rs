@@ -5,12 +5,12 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Memory-access hint passed to POSIX `madvise` when mapping a file.
+/// Memory-access hint passed to OS virtual-memory mapping (`madvise` on Unix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmapAdvice {
     /// Sequential forward scan (`MADV_SEQUENTIAL`).
@@ -26,15 +26,7 @@ mod unix_ffi {
     pub const PROT_READ: i32 = 1;
     pub const MAP_PRIVATE: i32 = 2;
     pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const MADV_RANDOM: i32 = 1;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const MADV_SEQUENTIAL: i32 = 2;
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub const MADV_RANDOM: i32 = 1;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const MADV_SEQUENTIAL: i32 = 2;
 
     #[link(name = "c")]
@@ -56,33 +48,62 @@ mod unix_ffi {
     }
 }
 
-/// Read-only private memory-mapped file region backed directly by POSIX `mmap`.
-#[cfg(unix)]
+#[cfg(windows)]
+mod win_ffi {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub const PAGE_READONLY: u32 = 0x02;
+    pub const FILE_MAP_READ: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateFileMappingW(
+            hFile: Handle,
+            lpFileMappingAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> Handle;
+        pub fn MapViewOfFile(
+            hFileMappingObject: Handle,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+        pub fn CloseHandle(hObject: Handle) -> i32;
+    }
+}
+
+/// Read-only memory-mapped file region backed directly by POSIX `mmap` or Win32 `CreateFileMappingW`/`MapViewOfFile`.
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 pub struct MmapBuf {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
 }
 
-#[cfg(unix)]
-// SAFETY: `MmapBuf` exposes immutable shared access (`&[u8]`) to a `MAP_PRIVATE | PROT_READ`
-// mapping whose lifetime is tied to `self`; read-only views can be safely shared across threads.
+#[cfg(any(unix, windows))]
+// SAFETY: `MmapBuf` exposes immutable shared access (`&[u8]`) to a read-only file mapping whose
+// lifetime is tied to `self`; read-only views can be safely shared across threads.
 unsafe impl Send for MmapBuf {}
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 // SAFETY: `MmapBuf` never mutates mapped memory.
 unsafe impl Sync for MmapBuf {}
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl MmapBuf {
-    /// Map the entire contents of `file` read-only (`PROT_READ | MAP_PRIVATE`).
+    /// Map the entire contents of `file` read-only (`PROT_READ | MAP_PRIVATE` on Unix,
+    /// `PAGE_READONLY` / `FILE_MAP_READ` on Windows).
     ///
     /// # Safety
     /// The caller must guarantee the underlying file is not truncated, shrunk, or modified
     /// externally while this `MmapBuf` (or any slice borrowed from it) remains alive; external
-    /// truncation on a mapped POSIX file raises `SIGBUS`.
+    /// truncation on a mapped file raises `SIGBUS` on POSIX or in-page errors on Windows.
     pub unsafe fn map(file: &File, advice: MmapAdvice) -> io::Result<Self> {
-        use std::os::fd::AsRawFd;
-
         let raw_len = file.metadata()?.len();
         if raw_len > isize::MAX as u64 {
             return Err(io::Error::new(
@@ -97,29 +118,72 @@ impl MmapBuf {
                 len: 0,
             });
         }
-        // SAFETY: `file.as_raw_fd()` is a valid open descriptor and `len > 0 && len <= isize::MAX`.
-        let mapped = unsafe {
-            unix_ffi::mmap(
-                std::ptr::null_mut(),
-                len,
-                unix_ffi::PROT_READ,
-                unix_ffi::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if mapped == unix_ffi::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor and `len > 0 && len <= isize::MAX`.
+            let mapped = unsafe {
+                unix_ffi::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    unix_ffi::PROT_READ,
+                    unix_ffi::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if mapped == unix_ffi::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let adv = match advice {
+                MmapAdvice::Sequential => unix_ffi::MADV_SEQUENTIAL,
+                MmapAdvice::Random => unix_ffi::MADV_RANDOM,
+            };
+            // SAFETY: `[mapped .. mapped + len)` was just returned by `mmap`. Best-effort kernel hint.
+            let _ = unsafe { unix_ffi::madvise(mapped, len, adv) };
+            let ptr = std::ptr::NonNull::new(mapped.cast::<u8>())
+                .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+            Ok(Self { ptr, len })
         }
-        let adv = match advice {
-            MmapAdvice::Sequential => unix_ffi::MADV_SEQUENTIAL,
-            MmapAdvice::Random => unix_ffi::MADV_RANDOM,
-        };
-        // SAFETY: `[mapped .. mapped + len)` was just returned by `mmap`. Best-effort kernel hint.
-        let _ = unsafe { unix_ffi::madvise(mapped, len, adv) };
-        let ptr = std::ptr::NonNull::new(mapped.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
-        Ok(Self { ptr, len })
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let _ = advice;
+            // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle and `len > 0`.
+            let mapping = unsafe {
+                win_ffi::CreateFileMappingW(
+                    file.as_raw_handle().cast(),
+                    std::ptr::null(),
+                    win_ffi::PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `mapping` is a valid section handle; Win32 keeps the section alive while
+            // the mapped view exists even after `CloseHandle(mapping)`.
+            let view =
+                unsafe { win_ffi::MapViewOfFile(mapping, win_ffi::FILE_MAP_READ, 0, 0, len) };
+            let err = if view.is_null() {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe {
+                win_ffi::CloseHandle(mapping);
+            }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            let ptr = std::ptr::NonNull::new(view.cast::<u8>())
+                .ok_or_else(|| io::Error::other("MapViewOfFile returned null pointer"))?;
+            Ok(Self { ptr, len })
+        }
     }
 
     /// Open `path` read-only and map its contents via [`Self::map`].
@@ -133,24 +197,32 @@ impl MmapBuf {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Deref for MmapBuf {
     type Target = [u8];
 
     #[inline]
     fn deref(&self) -> &[u8] {
         // SAFETY: if `len == 0`, `ptr` is non-null aligned `dangling()` and slice is empty;
-        // otherwise `[ptr .. ptr + len)` is a valid `MAP_PRIVATE | PROT_READ` mapping.
+        // otherwise `[ptr .. ptr + len)` is a valid read-only OS file mapping.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for MmapBuf {
     fn drop(&mut self) {
         if self.len > 0 {
-            // SAFETY: `[self.ptr .. self.ptr + self.len)` came from `unix_ffi::mmap`.
-            let _ = unsafe { unix_ffi::munmap(self.ptr.as_ptr().cast(), self.len) };
+            #[cfg(unix)]
+            {
+                // SAFETY: `[self.ptr .. self.ptr + self.len)` came from `unix_ffi::mmap`.
+                let _ = unsafe { unix_ffi::munmap(self.ptr.as_ptr().cast(), self.len) };
+            }
+            #[cfg(windows)]
+            {
+                // SAFETY: `self.ptr` came from `win_ffi::MapViewOfFile`.
+                let _ = unsafe { win_ffi::UnmapViewOfFile(self.ptr.as_ptr().cast()) };
+            }
         }
     }
 }
@@ -394,7 +466,7 @@ pub(crate) fn read_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) ->
     Ok(())
 }
 
-#[cfg(all(not(target_family = "wasm"), not(unix), not(windows)))]
+#[cfg(any(target_family = "wasm", all(not(unix), not(windows))))]
 #[allow(dead_code)]
 pub(crate) fn read_exact_at(_file: &File, _offset: u64, _buf: &mut [u8]) -> io::Result<()> {
     Err(io::Error::new(

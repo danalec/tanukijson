@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! High-speed raw-to-raw JSON whitespace minifier (`std`).
+//! High-speed raw-to-raw JSON whitespace minifier (`#![no_std] + alloc` and `std`).
 //!
 //! Runtime-dispatched across `AVX-512` (`VPCLMULQDQ`/`VBMI2`/`BW`), `AVX2`, `SSE4.2`,
 //! ARM64 `NEON`+`PMULL`, WebAssembly `simd128`, and portable scalar kernels, plus
@@ -33,38 +33,15 @@ pub fn minify(input: &str) -> Result<String, JsonParseError> {
 pub fn minify_into(input: &str, out: &mut Vec<u8>) -> Result<(), JsonParseError> {
     minify_bytes_into(input.as_bytes(), out)
 }
-/// Minify raw JSON `bytes` into `out` (cleared first) with fused SIMD UTF-8 validation.
+/// Minify raw JSON `bytes` into `out` (cleared first) with fused single-pass SIMD UTF-8 validation.
 pub fn minify_bytes_checked_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
     out.clear();
     if bytes.is_empty() {
         return Ok(());
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if detect::avx512bw()
-        && detect::avx512vbmi2()
-        && detect::pclmulqdq()
-        && detect::avx2()
-        && detect::bmi2_popcnt()
-    {
-        out.reserve(bytes.len() + 128);
-        let written = unsafe {
-            minify_avx512_raw::<true>(
-                bytes.as_ptr(),
-                bytes.len(),
-                out.as_mut_ptr(),
-                bytes,
-                Carry::default(),
-                true,
-                true,
-            )
-        }?;
-        unsafe { out.set_len(written) };
-        return Ok(());
-    }
-    crate::utf8::validate_utf8_str(bytes)?;
-    minify_raw_with_seed(bytes, out, Carry::default(), true)
+    minify_raw_with_seed::<true>(bytes, out, Carry::default(), true)
 }
-/// Minify raw JSON `bytes` into a compact `String` with fused SIMD UTF-8 validation.
+/// Minify raw JSON `bytes` into a compact `String` with fused single-pass SIMD UTF-8 validation.
 pub fn minify_bytes_checked(bytes: &[u8]) -> Result<String, JsonParseError> {
     let mut out = Vec::new();
     minify_bytes_checked_into(bytes, &mut out)?;
@@ -76,30 +53,43 @@ pub fn minify_bytes_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonPars
     if bytes.is_empty() {
         return Ok(());
     }
-    minify_raw_with_seed(bytes, out, Carry::default(), true)
+    minify_raw_with_seed::<false>(bytes, out, Carry::default(), true)
 }
-fn minify_raw_dispatch(
-    bytes: &[u8],
+#[inline]
+fn minify_raw_dispatch<const CHECK_UTF8: bool>(
+    src: *const u8,
+    len: usize,
     dst: *mut u8,
     seed: Carry,
+    allow_tail_overrun: bool,
     check_eof: bool,
 ) -> Result<usize, JsonParseError> {
+    let _ = allow_tail_overrun;
     crate::dispatch_arch! {
         avx512(detect::avx512bw() && detect::pclmulqdq() && detect::avx2() && detect::bmi2_popcnt()) => unsafe {
-            minify_avx512_raw::<false>(bytes.as_ptr(), bytes.len(), dst, bytes, seed, true, check_eof)
+            minify_avx512_raw::<CHECK_UTF8>(src, len, dst, seed, allow_tail_overrun, check_eof)
         },
         avx2(json_scan::has_avx2_pclmulqdq() && detect::bmi2_popcnt()) => unsafe {
-            minify_avx2_raw(bytes.as_ptr(), bytes.len(), dst, bytes, seed, check_eof)
+            minify_avx2_raw::<CHECK_UTF8>(src, len, dst, seed, check_eof)
         },
         sse(json_scan::has_sse42()) => unsafe {
-            minify_sse42_raw(bytes.as_ptr(), bytes.len(), dst, bytes, seed, check_eof)
+            if CHECK_UTF8 {
+                crate::utf8::validate_utf8_str(core::slice::from_raw_parts(src, len))?;
+            }
+            minify_sse42_raw(src, len, dst, seed, check_eof)
         },
-        neon(true) => unsafe { minify_neon_raw(bytes.as_ptr(), bytes.len(), dst, bytes, seed, check_eof) },
-        wasm(true) => unsafe { minify_wasm_raw(bytes.as_ptr(), bytes.len(), dst, bytes, seed, check_eof) },
-        scalar => unsafe { minify_scalar_raw(bytes.as_ptr(), bytes.len(), dst, bytes, seed, check_eof) },
+        neon(true) => unsafe { minify_neon_raw::<CHECK_UTF8>(src, len, dst, seed, check_eof) },
+        wasm(true) => unsafe { minify_wasm_raw::<CHECK_UTF8>(src, len, dst, seed, check_eof) },
+        scalar => unsafe {
+            if CHECK_UTF8 {
+                crate::utf8::validate_utf8_str(core::slice::from_raw_parts(src, len))?;
+            }
+            minify_scalar_raw(src, len, dst, seed, check_eof)
+        },
     }
 }
-fn minify_raw_with_seed(
+#[inline]
+fn minify_raw_with_seed<const CHECK_UTF8: bool>(
     bytes: &[u8],
     out: &mut Vec<u8>,
     seed: Carry,
@@ -107,7 +97,14 @@ fn minify_raw_with_seed(
 ) -> Result<(), JsonParseError> {
     out.clear();
     out.reserve(bytes.len() + 128);
-    let written = minify_raw_dispatch(bytes, out.as_mut_ptr(), seed, check_eof)?;
+    let written = minify_raw_dispatch::<CHECK_UTF8>(
+        bytes.as_ptr(),
+        bytes.len(),
+        out.as_mut_ptr(),
+        seed,
+        true,
+        check_eof,
+    )?;
     unsafe { out.set_len(written) };
     Ok(())
 }
@@ -116,34 +113,57 @@ pub fn minify_in_place(buf: &mut [u8]) -> Result<usize, JsonParseError> {
     if buf.is_empty() {
         return Ok(0);
     }
-    let len = buf.len();
     let ptr = buf.as_mut_ptr();
-    let seed = Carry::default();
-    crate::dispatch_arch! {
-        avx512(detect::avx512bw() && detect::pclmulqdq() && detect::avx2() && detect::bmi2_popcnt()) => unsafe {
-            minify_avx512_raw::<false>(ptr, len, ptr, &[], seed, false, true)
-        },
-        avx2(json_scan::has_avx2_pclmulqdq() && detect::bmi2_popcnt()) => unsafe {
-            minify_avx2_raw(ptr, len, ptr, &[], seed, true)
-        },
-        sse(json_scan::has_sse42()) => unsafe {
-            minify_sse42_raw(ptr, len, ptr, &[], seed, true)
-        },
-        neon(true) => unsafe { minify_neon_raw(ptr, len, ptr, &[], seed, true) },
-        wasm(true) => unsafe { minify_wasm_raw(ptr, len, ptr, &[], seed, true) },
-        scalar => unsafe { minify_scalar_raw(ptr, len, ptr, &[], seed, true) },
+    minify_raw_dispatch::<false>(ptr, buf.len(), ptr, Carry::default(), false, true)
+}
+/// Minify raw JSON `buf` in-place with fused single-pass SIMD UTF-8 validation,
+/// returning the minified byte length.
+pub fn minify_bytes_checked_in_place(buf: &mut [u8]) -> Result<usize, JsonParseError> {
+    if buf.is_empty() {
+        return Ok(0);
     }
+    let ptr = buf.as_mut_ptr();
+    minify_raw_dispatch::<true>(ptr, buf.len(), ptr, Carry::default(), false, true)
 }
 #[inline]
 fn chunk_string_parity(bytes: &[u8], init_esc: bool) -> bool {
     let mut parity = false;
     #[allow(unused_mut)]
     let (mut pe, mut at) = (u64::from(init_esc), 0usize);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if detect::avx512bw() && detect::bmi2_popcnt() && bytes.len() >= 128 {
+        #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
+        unsafe fn avx512_parity(bytes: &[u8], parity: &mut bool, pe: &mut u64, at: &mut usize) {
+            use crate::x86_arch::*;
+            let (qv, bsv) = (_mm512_set1_epi8(b'"' as i8), _mm512_set1_epi8(b'\\' as i8));
+            while *at + 128 <= bytes.len() {
+                let p = unsafe { bytes.as_ptr().add(*at) };
+                let (v0, v1) = unsafe {
+                    (
+                        _mm512_loadu_si512(p as _),
+                        _mm512_loadu_si512(p.add(64) as _),
+                    )
+                };
+                let (q0, q1) = (
+                    _mm512_cmpeq_epi8_mask(v0, qv),
+                    _mm512_cmpeq_epi8_mask(v1, qv),
+                );
+                let (b0, b1) = (
+                    _mm512_cmpeq_epi8_mask(v0, bsv),
+                    _mm512_cmpeq_epi8_mask(v1, bsv),
+                );
+                let (e0, e1) = json_scan::esc_parity_pair(b0, b1, pe);
+                *parity ^= (((q0 & !e0) ^ (q1 & !e1)).count_ones() & 1) != 0;
+                *at += 128;
+            }
+        }
+        unsafe { avx512_parity(bytes, &mut parity, &mut pe, &mut at) };
+    }
     #[cfg(all(
         any(target_arch = "x86_64", target_arch = "x86"),
         target_feature = "sse2"
     ))]
-    if detect::avx2() && detect::bmi2_popcnt() && bytes.len() >= 64 {
+    if detect::avx2() && detect::bmi2_popcnt() && at + 64 <= bytes.len() {
         #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
         unsafe fn avx2_parity(bytes: &[u8], parity: &mut bool, pe: &mut u64, at: &mut usize) {
             use crate::x86_arch::*;
@@ -176,15 +196,34 @@ fn chunk_string_parity(bytes: &[u8], init_esc: bool) -> bool {
     }
     parity
 }
-/// Parallel JSON whitespace minifier using [`crate::pool::global_pool`] for inputs `>= 256 KiB`.
-pub fn minify_par(input: &str) -> Result<String, JsonParseError> {
+fn minify_par_core<const CHECK_UTF8: bool>(
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), JsonParseError> {
     const PAR_MIN_BYTES: usize = 262_144;
-    let bytes = input.as_bytes();
     let n_threads = crate::pool::effective_threads();
     if bytes.len() < PAR_MIN_BYTES || n_threads <= 1 {
-        return minify(input);
+        return if CHECK_UTF8 {
+            minify_bytes_checked_into(bytes, out)
+        } else {
+            minify_bytes_into(bytes, out)
+        };
     }
-    let ranges = json_scan::par_4096_ranges(bytes.len(), n_threads);
+    let mut ranges = json_scan::par_4096_ranges(bytes.len(), n_threads);
+    if CHECK_UTF8 {
+        // Align interior chunk boundaries to UTF-8 codepoint boundaries (at most +3 continuation bytes)
+        // so each worker validates UTF-8 independently in its fused pass.
+        for i in 1..ranges.len() {
+            let mut bnd = ranges[i].0;
+            let lim = (bnd + 3).min(bytes.len());
+            while bnd < lim && (bytes[bnd] & 0xC0) == 0x80 {
+                bnd += 1;
+            }
+            ranges[i - 1].1 = bnd;
+            ranges[i].0 = bnd;
+        }
+        ranges.retain(|&(s, e)| s < e);
+    }
     let pool = crate::pool::global_pool();
     let esc_starts: Vec<bool> = ranges
         .iter()
@@ -201,32 +240,108 @@ pub fn minify_par(input: &str) -> Result<String, JsonParseError> {
         running ^= p;
     }
     if running {
+        if CHECK_UTF8 {
+            crate::utf8::validate_utf8_str(bytes)?;
+        }
         return Err(crate::index_parser::error_at_static(
             bytes,
             bytes.len(),
             "Unterminated string",
         ));
     }
-    let parts = pool.par_map_indexed(ranges.len(), 2, &|idx, _: &mut ()| {
-        let (s, e) = ranges[idx];
-        let mut part = Vec::new();
-        let seed = Carry {
-            in_string: in_str_starts[idx],
-            run: esc_starts[idx],
-            parity: esc_starts[idx],
-        };
-        let _ = minify_raw_with_seed(&bytes[s..e], &mut part, seed, false);
-        part
-    });
-    let total: usize = parts.iter().map(|p| p.len()).sum();
-    let mut out = Vec::with_capacity(total);
-    for p in parts {
-        out.extend_from_slice(&p);
+    let parts: Vec<Result<Vec<u8>, JsonParseError>> =
+        pool.par_map_indexed(ranges.len(), 2, &|idx, _: &mut ()| {
+            let (s, e) = ranges[idx];
+            let mut part = Vec::new();
+            let seed = Carry {
+                in_string: in_str_starts[idx],
+                run: esc_starts[idx],
+                parity: esc_starts[idx],
+            };
+            minify_raw_with_seed::<CHECK_UTF8>(&bytes[s..e], &mut part, seed, false)?;
+            Ok(part)
+        });
+    let mut total = 0usize;
+    for p in &parts {
+        match p {
+            Ok(v) => total += v.len(),
+            Err(_) => {
+                // Re-locate exact global byte offset of UTF-8 error across `bytes`.
+                if CHECK_UTF8 {
+                    crate::utf8::validate_utf8_str(bytes)?;
+                }
+                return Err(p.as_ref().err().unwrap().clone());
+            }
+        }
     }
+    out.clear();
+    out.reserve(total);
+    for p in parts.into_iter().flatten() {
+        crate::bpath_prim::fast_extend_bytes(out, &p);
+    }
+    Ok(())
+}
+/// Parallel JSON whitespace minifier writing into `out` using [`crate::pool::global_pool`] for inputs `>= 256 KiB`.
+pub fn minify_par_into(input: &str, out: &mut Vec<u8>) -> Result<(), JsonParseError> {
+    minify_par_core::<false>(input.as_bytes(), out)
+}
+/// Parallel JSON whitespace minifier using [`crate::pool::global_pool`] for inputs `>= 256 KiB`.
+pub fn minify_par(input: &str) -> Result<String, JsonParseError> {
+    let mut out = Vec::new();
+    minify_par_into(input, &mut out)?;
     Ok(unsafe { String::from_utf8_unchecked(out) })
 }
+/// Parallel raw-byte JSON whitespace minifier with fused SIMD UTF-8 validation writing into `out`.
+pub fn minify_par_bytes_checked_into(
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), JsonParseError> {
+    minify_par_core::<true>(bytes, out)
+}
+/// Parallel raw-byte JSON whitespace minifier with fused SIMD UTF-8 validation.
+pub fn minify_par_bytes_checked(bytes: &[u8]) -> Result<String, JsonParseError> {
+    let mut out = Vec::new();
+    minify_par_bytes_checked_into(bytes, &mut out)?;
+    Ok(unsafe { String::from_utf8_unchecked(out) })
+}
+#[cold]
+#[inline(never)]
+unsafe fn cold_unterminated_err(
+    src: *const u8,
+    len: usize,
+    dst_base: *mut u8,
+    dst: *mut u8,
+) -> JsonParseError {
+    let (ptr, n) = if core::ptr::eq(src, dst_base as *const u8) {
+        (dst_base as *const u8, (dst as usize) - (dst_base as usize))
+    } else {
+        (src, len)
+    };
+    let slice = unsafe { core::slice::from_raw_parts(ptr, n) };
+    crate::index_parser::error_at_static(slice, n, "Unterminated string")
+}
+#[allow(dead_code)]
+#[cold]
+#[inline(never)]
+unsafe fn cold_utf8_err(
+    src: *const u8,
+    len: usize,
+    at: usize,
+    dst_base: *mut u8,
+    dst: *mut u8,
+) -> JsonParseError {
+    if !core::ptr::eq(src, dst_base as *const u8) {
+        return crate::utf8::cold_utf8_error(unsafe { core::slice::from_raw_parts(src, len) });
+    }
+    let written = (dst as usize) - (dst_base as usize);
+    let head = unsafe { core::slice::from_raw_parts(dst_base as *const u8, written) };
+    if core::str::from_utf8(head).is_err() {
+        return crate::utf8::cold_utf8_error(head);
+    }
+    let tail = unsafe { core::slice::from_raw_parts(src.add(at.min(len)), len.saturating_sub(at)) };
+    crate::utf8::cold_utf8_error(tail)
+}
 #[inline]
-#[allow(clippy::too_many_arguments)]
 unsafe fn finish_minify_tail(
     src: *const u8,
     len: usize,
@@ -234,7 +349,6 @@ unsafe fn finish_minify_tail(
     carry: Carry,
     dst_base: *mut u8,
     mut dst: *mut u8,
-    err_bytes: &[u8],
     check_eof: bool,
 ) -> Result<usize, JsonParseError> {
     let (mut esc, mut in_str) = (carry.run && carry.parity, carry.in_string);
@@ -253,11 +367,7 @@ unsafe fn finish_minify_tail(
         i += 1;
     }
     if check_eof && in_str {
-        return Err(crate::index_parser::error_at_static(
-            err_bytes,
-            err_bytes.len(),
-            "Unterminated string",
-        ));
+        return Err(unsafe { cold_unterminated_err(src, len, dst_base, dst) });
     }
     Ok((dst as usize) - (dst_base as usize))
 }
@@ -266,11 +376,10 @@ unsafe fn minify_scalar_raw(
     src: *const u8,
     len: usize,
     dst: *mut u8,
-    err_bytes: &[u8],
     seed: Carry,
     check_eof: bool,
 ) -> Result<usize, JsonParseError> {
-    unsafe { finish_minify_tail(src, len, 0, seed, dst, dst, err_bytes, check_eof) }
+    unsafe { finish_minify_tail(src, len, 0, seed, dst, dst, check_eof) }
 }
 #[cfg(test)]
 pub(crate) fn minify_scalar_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
@@ -280,16 +389,7 @@ pub(crate) fn minify_scalar_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), 
     }
     out.reserve(bytes.len());
     let dst = out.as_mut_ptr();
-    let n = unsafe {
-        minify_scalar_raw(
-            bytes.as_ptr(),
-            bytes.len(),
-            dst,
-            bytes,
-            Carry::default(),
-            true,
-        )
-    }?;
+    let n = unsafe { minify_scalar_raw(bytes.as_ptr(), bytes.len(), dst, Carry::default(), true) }?;
     unsafe { out.set_len(n) };
     Ok(())
 }
@@ -433,13 +533,12 @@ mod simd_min {
             }
         }
     }
+    #[allow(dead_code)]
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     unsafe fn minify_loop64<C: FnMut(*const u8) -> (u64, u64, u64), P: Fn(u64) -> u64 + Copy>(
         src: *const u8,
         len: usize,
         dst_base: *mut u8,
-        err_bytes: &[u8],
         mut carry: Carry,
         check_eof: bool,
         mut classify: C,
@@ -459,16 +558,16 @@ mod simd_min {
                 dst = emit_compressed64(p, dst, drop);
                 at += 64;
             }
-            finish_minify_tail(src, len, at, carry, dst_base, dst, err_bytes, check_eof)
+            finish_minify_tail(src, len, at, carry, dst_base, dst, check_eof)
         }
     }
+    #[allow(unused_macros)]
     macro_rules! run_16x4_loop {
-        ($src:expr, $len:expr, $dst:expr, $err:expr, $seed:expr, $check:expr, $prefix:expr, $pack:expr, $eq:expr, $q:expr, $bs:expr, $ws:expr, |$p:ident| $load:expr) => {
+        ($src:expr, $len:expr, $dst:expr, $seed:expr, $check:expr, $prefix:expr, $pack:expr, $eq:expr, $q:expr, $bs:expr, $ws:expr, |$p:ident| $load:expr) => {
             minify_loop64(
                 $src,
                 $len,
                 $dst,
-                $err,
                 $seed,
                 $check,
                 |$p| {
@@ -501,18 +600,23 @@ mod simd_min {
                 src: *const u8,
                 len: usize,
                 dst: *mut u8,
-                err_bytes: &[u8],
                 seed: Carry,
                 allow_tail_overrun: bool,
                 check_eof: bool,
             ) -> Result<usize, JsonParseError> {
                 if detect::avx512vbmi2() {
-                    unsafe { minify_avx512_vbmi2_raw::<CHECK_UTF8>(src, len, dst, err_bytes, seed, allow_tail_overrun, check_eof) }
-                } else {
-                    if CHECK_UTF8 {
-                        crate::utf8::validate_utf8_str(unsafe { core::slice::from_raw_parts(src, len) })?;
+                    unsafe {
+                        minify_avx512_vbmi2_raw::<CHECK_UTF8>(
+                            src,
+                            len,
+                            dst,
+                            seed,
+                            allow_tail_overrun,
+                            check_eof,
+                        )
                     }
-                    unsafe { minify_avx2_raw(src, len, dst, err_bytes, seed, check_eof) }
+                } else {
+                    unsafe { minify_avx2_raw::<CHECK_UTF8>(src, len, dst, seed, check_eof) }
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -521,7 +625,6 @@ mod simd_min {
                 src: *const u8,
                 len: usize,
                 dst_base: *mut u8,
-                err_bytes: &[u8],
                 seed: Carry,
                 allow_tail_overrun: bool,
                 check_eof: bool,
@@ -529,18 +632,26 @@ mod simd_min {
                 let (mut dst, (mut prev_in_s, mut prev_esc)) = (dst_base, seed_bits(seed));
                 unsafe {
                     let ws_tbl = _mm512_broadcast_i32x4(_mm_loadu_si128(json_scan::WS_SHUFTI.as_ptr() as _));
-                    let (qv, bsv, pad_ws, ones) = (_mm512_set1_epi8(b'"' as i8), _mm512_set1_epi8(b'\\' as i8), _mm512_set1_epi8(b' ' as i8), _mm_set1_epi64x(-1));
+                    let (qv, bsv, pad_ws, ones) = (
+                        _mm512_set1_epi8(b'"' as i8),
+                        _mm512_set1_epi8(b'\\' as i8),
+                        _mm512_set1_epi8(b' ' as i8),
+                        _mm_set1_epi64x(-1),
+                    );
                     let clmul = |x: u64| _mm_cvtsi128_si64(_mm_clmulepi64_si128(_mm_cvtsi64_si128(x as i64), ones, 0)) as u64;
                     let mut utf8_ck = crate::utf8::x512::Avx512Utf8Checker::new();
                     macro_rules! c512 {
                         ($v:expr) => {
-                            ([_mm512_cmpeq_epi8_mask($v, _mm512_shuffle_epi8(ws_tbl, $v)), 0, _mm512_cmpeq_epi8_mask($v, qv), _mm512_cmpeq_epi8_mask($v, bsv), 0, 0, 0], false)
+                            (
+                                _mm512_cmpeq_epi8_mask($v, _mm512_shuffle_epi8(ws_tbl, $v)),
+                                _mm512_cmpeq_epi8_mask($v, qv),
+                                _mm512_cmpeq_epi8_mask($v, bsv),
+                            )
                         };
                     }
                     macro_rules! minify_pair128 {
                         ($v0:expr, $v1:expr) => {{
-                            let (r0, r1) = (c512!($v0), c512!($v1));
-                            let (q0, b0, q1, b1) = (r0.0[2], r0.0[3], r1.0[2], r1.0[3]);
+                            let ((ws0, q0, b0), (ws1, q1, b1)) = (c512!($v0), c512!($v1));
                             let (in0, in1) = if (b0 | b1 | prev_esc) == 0 {
                                 if (q0 | q1) == 0 {
                                     (prev_in_s, prev_in_s)
@@ -552,15 +663,23 @@ mod simd_min {
                                     (s0, s1)
                                 }
                             } else {
-                                let tg0 = q0 & !esc_parity_step(b0, &mut prev_esc);
-                                let tg1 = q1 & !esc_parity_step(b1, &mut prev_esc);
+                                let tg0 = if (b0 | prev_esc) == 0 {
+                                    q0
+                                } else {
+                                    q0 & !esc_parity_step(b0, &mut prev_esc)
+                                };
+                                let tg1 = if (b1 | prev_esc) == 0 {
+                                    q1
+                                } else {
+                                    q1 & !esc_parity_step(b1, &mut prev_esc)
+                                };
                                 let (x0, x1) = (clmul(tg0), clmul(tg1));
                                 let s0 = x0 ^ prev_in_s;
                                 let s1 = x1 ^ ((s0 as i64) >> 63) as u64;
                                 prev_in_s = (((x0 ^ x1 ^ prev_in_s) as i64) >> 63) as u64;
                                 (s0, s1)
                             };
-                            let (k0, k1) = (!(r0.0[0] & !in0), !(r1.0[0] & !in1));
+                            let (k0, k1) = (!(ws0 & !in0), !(ws1 & !in1));
                             if (k0 & k1) == u64::MAX {
                                 _mm512_storeu_si512(dst as _, $v0);
                                 _mm512_storeu_si512(dst.add(64) as _, $v1);
@@ -596,12 +715,14 @@ mod simd_min {
                                 utf8_ck.check_block(v);
                             }
                         }
-                        let r = c512!(v);
-                        let in_s = clmul(r.0[2] & !esc_parity_step(r.0[3], &mut prev_esc)) ^ prev_in_s;
+                        let (ws, q, bs) = c512!(v);
+                        let in_s = clmul(q & !esc_parity_step(bs, &mut prev_esc)) ^ prev_in_s;
                         prev_in_s = ((in_s as i64) >> 63) as u64;
-                        let keep = !(r.0[0] & !in_s) & vm;
-                        _mm512_storeu_si512(dst as _, _mm512_maskz_compress_epi8(keep, v));
-                        dst = dst.add(keep.count_ones() as usize);
+                        let keep = !(ws & !in_s) & vm;
+                        if keep != 0 {
+                            _mm512_storeu_si512(dst as _, _mm512_maskz_compress_epi8(keep, v));
+                            dst = dst.add(keep.count_ones() as usize);
+                        }
                         at += rem.min(64);
                     }
                     if CHECK_UTF8 {
@@ -616,14 +737,16 @@ mod simd_min {
                             }
                         }
                         if !utf8_ck.finish_ok() {
-                            return Err(crate::utf8::cold_utf8_error(err_bytes));
+                            return Err(cold_utf8_err(src, len, at, dst_base, dst));
                         }
                     }
                     if at < len {
                         let carry = Carry { in_string: prev_in_s != 0, run: prev_esc != 0, parity: prev_esc != 0 };
-                        return finish_minify_tail(src, len, at, carry, dst_base, dst, err_bytes, check_eof);
+                        return finish_minify_tail(src, len, at, carry, dst_base, dst, check_eof);
                     }
-                    if check_eof && prev_in_s != 0 { return Err(crate::index_parser::error_at_static(err_bytes, err_bytes.len(), "Unterminated string")); }
+                    if check_eof && prev_in_s != 0 {
+                        return Err(cold_unterminated_err(src, len, dst_base, dst));
+                    }
                     Ok((dst as usize) - (dst_base as usize))
                 }
             }
@@ -633,29 +756,35 @@ mod simd_min {
                 if bytes.is_empty() { return Ok(()); }
                 out.reserve(bytes.len() + 128);
                 let dst = out.as_mut_ptr();
-                let n = unsafe { minify_avx512_raw::<false>(bytes.as_ptr(), bytes.len(), dst, bytes, Carry::default(), true, true) }?;
+                let n = unsafe { minify_avx512_raw::<false>(bytes.as_ptr(), bytes.len(), dst, Carry::default(), true, true) }?;
                 unsafe { out.set_len(n) };
                 Ok(())
             }
             #[target_feature(enable = "avx2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
-            pub(crate) unsafe fn minify_avx2_raw(
+            pub(crate) unsafe fn minify_avx2_raw<const CHECK_UTF8: bool>(
                 src: *const u8,
                 len: usize,
                 dst_base: *mut u8,
-                err_bytes: &[u8],
                 seed: Carry,
                 check_eof: bool,
             ) -> Result<usize, JsonParseError> {
                 if len < 64 {
-                    return unsafe { minify_scalar_raw(src, len, dst_base, err_bytes, seed, check_eof) };
+                    if CHECK_UTF8 {
+                        crate::utf8::validate_utf8_str(unsafe { core::slice::from_raw_parts(src, len) })?;
+                    }
+                    return unsafe { minify_scalar_raw(src, len, dst_base, seed, check_eof) };
                 }
                 let (mut dst, (mut pis, mut pe), mut at, end128) = (dst_base, seed_bits(seed), 0usize, len & !127);
                 unsafe {
                     let ws_tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(json_scan::WS_SHUFTI.as_ptr() as _));
                     let (qv, bsv) = (_mm256_set1_epi8(b'"' as i8), _mm256_set1_epi8(b'\\' as i8));
+                    let mut utf8_ck = crate::utf8::x2::Avx2Utf8Checker::new();
                     let m64 = |a: __m256i, b: __m256i| u64::from(_mm256_movemask_epi8(a) as u32) | (u64::from(_mm256_movemask_epi8(b) as u32) << 32);
-                    let cls = |p: *const u8| -> json_scan::RawBlock {
+                    let mut cls = |p: *const u8| -> json_scan::RawBlock {
                         let (v0, v1) = (_mm256_loadu_si256(p as _), _mm256_loadu_si256(p.add(32) as _));
+                        if CHECK_UTF8 {
+                            let _ = utf8_ck.feed_pair(v0, v1);
+                        }
                         (
                             [
                                 m64(_mm256_cmpeq_epi8(v0, _mm256_shuffle_epi8(ws_tbl, v0)), _mm256_cmpeq_epi8(v1, _mm256_shuffle_epi8(ws_tbl, v1))),
@@ -683,8 +812,22 @@ mod simd_min {
                         dst = emit_compressed64(p, dst, r.0[0] & !in_s);
                         at += 64;
                     }
+                    if CHECK_UTF8 {
+                        if at < len {
+                            let mut pad = [b' '; 64];
+                            core::ptr::copy_nonoverlapping(src.add(at), pad.as_mut_ptr(), len - at);
+                            let (v0, v1) = (
+                                _mm256_loadu_si256(pad.as_ptr() as _),
+                                _mm256_loadu_si256(pad.as_ptr().add(32) as _),
+                            );
+                            let _ = utf8_ck.feed_pair(v0, v1);
+                        }
+                        if !utf8_ck.finish_ok() {
+                            return Err(cold_utf8_err(src, len, at, dst_base, dst));
+                        }
+                    }
                     let carry = Carry { in_string: pis != 0, run: pe != 0, parity: pe != 0 };
-                    finish_minify_tail(src, len, at, carry, dst_base, dst, err_bytes, check_eof)
+                    finish_minify_tail(src, len, at, carry, dst_base, dst, check_eof)
                 }
             }
             #[cfg(test)]
@@ -693,15 +836,15 @@ mod simd_min {
                 if bytes.is_empty() { return Ok(()); }
                 out.reserve(bytes.len() + 128);
                 let dst = out.as_mut_ptr();
-                let n = unsafe { minify_avx2_raw(bytes.as_ptr(), bytes.len(), dst, bytes, Carry::default(), true) }?;
+                let n = unsafe { minify_avx2_raw::<false>(bytes.as_ptr(), bytes.len(), dst, Carry::default(), true) }?;
                 unsafe { out.set_len(n) };
                 Ok(())
             }
             #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
-            pub(crate) unsafe fn minify_sse42_raw(src: *const u8, len: usize, dst: *mut u8, err: &[u8], seed: Carry, check_eof: bool) -> Result<usize, JsonParseError> {
+            pub(crate) unsafe fn minify_sse42_raw(src: *const u8, len: usize, dst: *mut u8, seed: Carry, check_eof: bool) -> Result<usize, JsonParseError> {
                 #[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
-                unsafe fn s_clmul(s: *const u8, l: usize, d: *mut u8, e: &[u8], sd: Carry, ce: bool) -> Result<usize, JsonParseError> { unsafe { minify_sse42_impl::<true>(s, l, d, e, sd, ce) } }
-                if detect::pclmulqdq() { unsafe { s_clmul(src, len, dst, err, seed, check_eof) } } else { unsafe { minify_sse42_impl::<false>(src, len, dst, err, seed, check_eof) } }
+                unsafe fn s_clmul(s: *const u8, l: usize, d: *mut u8, sd: Carry, ce: bool) -> Result<usize, JsonParseError> { unsafe { minify_sse42_impl::<true>(s, l, d, sd, ce) } }
+                if detect::pclmulqdq() { unsafe { s_clmul(src, len, dst, seed, check_eof) } } else { unsafe { minify_sse42_impl::<false>(src, len, dst, seed, check_eof) } }
             }
             #[cfg(test)]
             pub(crate) unsafe fn minify_sse42_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
@@ -709,37 +852,35 @@ mod simd_min {
                 if bytes.is_empty() { return Ok(()); }
                 out.reserve(bytes.len() + 128);
                 let dst = out.as_mut_ptr();
-                let n = unsafe { minify_sse42_raw(bytes.as_ptr(), bytes.len(), dst, bytes, Carry::default(), true) }?;
+                let n = unsafe { minify_sse42_raw(bytes.as_ptr(), bytes.len(), dst, Carry::default(), true) }?;
                 unsafe { out.set_len(n) };
                 Ok(())
             }
             #[inline(always)]
-            unsafe fn minify_sse42_impl<const USE_CLMUL: bool>(src: *const u8, len: usize, dst: *mut u8, err: &[u8], seed: Carry, check_eof: bool) -> Result<usize, JsonParseError> {
+            unsafe fn minify_sse42_impl<const USE_CLMUL: bool>(src: *const u8, len: usize, dst: *mut u8, seed: Carry, check_eof: bool) -> Result<usize, JsonParseError> {
                 unsafe {
                     let (ws_tbl, qv, bsv) = (_mm_loadu_si128(json_scan::WS_SHUFTI.as_ptr() as _), _mm_set1_epi8(b'"' as i8), _mm_set1_epi8(b'\\' as i8));
                     let pack = |a: __m128i, b: __m128i, c: __m128i, d: __m128i| json_scan::fold4(_mm_movemask_epi8(a) as u16, _mm_movemask_epi8(b) as u16, _mm_movemask_epi8(c) as u16, _mm_movemask_epi8(d) as u16);
-                    run_16x4_loop!(src, len, dst, err, seed, check_eof, |x| if USE_CLMUL { json_scan::prefix_xor_clmul(x) } else { prefix_xor(x) }, pack, |a, b| _mm_cmpeq_epi8(a, b), qv, bsv, |v| _mm_shuffle_epi8(ws_tbl, v), |p| (_mm_loadu_si128(p as _), _mm_loadu_si128(p.add(16) as _), _mm_loadu_si128(p.add(32) as _), _mm_loadu_si128(p.add(48) as _)))
+                    run_16x4_loop!(src, len, dst, seed, check_eof, |x| if USE_CLMUL { json_scan::prefix_xor_clmul(x) } else { prefix_xor(x) }, pack, |a, b| _mm_cmpeq_epi8(a, b), qv, bsv, |v| _mm_shuffle_epi8(ws_tbl, v), |p| (_mm_loadu_si128(p as _), _mm_loadu_si128(p.add(16) as _), _mm_loadu_si128(p.add(32) as _), _mm_loadu_si128(p.add(48) as _)))
                 }
             }
         }
         pub(crate) use x86::*;
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    pub(super) unsafe fn minify_neon_raw(
+    pub(super) unsafe fn minify_neon_raw<const CHECK_UTF8: bool>(
         src: *const u8,
         len: usize,
         dst: *mut u8,
-        err: &[u8],
         seed: Carry,
         check_eof: bool,
     ) -> Result<usize, JsonParseError> {
         use core::arch::aarch64::*;
         #[inline(always)]
-        unsafe fn neon_loop<P: Fn(u64) -> u64 + Copy>(
+        unsafe fn neon_loop<const CHECK_UTF8: bool, P: Fn(u64) -> u64 + Copy>(
             src: *const u8,
             len: usize,
-            dst: *mut u8,
-            err: &[u8],
+            dst_base: *mut u8,
             seed: Carry,
             check_eof: bool,
             px: P,
@@ -751,52 +892,79 @@ mod simd_min {
                     vdupq_n_u8(b'"'),
                     vdupq_n_u8(b'\\'),
                 );
-                run_16x4_loop!(
-                    src,
-                    len,
-                    dst,
-                    err,
-                    seed,
-                    check_eof,
-                    px,
-                    json_scan::neon_movemask_bulk,
-                    |a, b| vceqq_u8(a, b),
-                    qv,
-                    bsv,
-                    |v| vqtbl1q_u8(ws_tbl, vandq_u8(v, nib)),
-                    |p| {
-                        let x = vld4q_u8(p);
-                        (x.0, x.1, x.2, x.3)
+                let mut utf8_ck = crate::utf8::neon::NeonUtf8Checker::new();
+                let (mut dst, mut at, mut carry) = (dst_base, 0usize, seed);
+                while at + 64 <= len {
+                    let p = src.add(at);
+                    if CHECK_UTF8 {
+                        let _ = utf8_ck.feed_quad_ptr(p);
                     }
-                )
+                    let x = vld4q_u8(p);
+                    let (v0, v1, v2, v3) = (x.0, x.1, x.2, x.3);
+                    let ws = json_scan::neon_movemask_bulk(
+                        vceqq_u8(v0, vqtbl1q_u8(ws_tbl, vandq_u8(v0, nib))),
+                        vceqq_u8(v1, vqtbl1q_u8(ws_tbl, vandq_u8(v1, nib))),
+                        vceqq_u8(v2, vqtbl1q_u8(ws_tbl, vandq_u8(v2, nib))),
+                        vceqq_u8(v3, vqtbl1q_u8(ws_tbl, vandq_u8(v3, nib))),
+                    );
+                    let q = json_scan::neon_movemask_bulk(
+                        vceqq_u8(v0, qv),
+                        vceqq_u8(v1, qv),
+                        vceqq_u8(v2, qv),
+                        vceqq_u8(v3, qv),
+                    );
+                    let bs = json_scan::neon_movemask_bulk(
+                        vceqq_u8(v0, bsv),
+                        vceqq_u8(v1, bsv),
+                        vceqq_u8(v2, bsv),
+                        vceqq_u8(v3, bsv),
+                    );
+                    let drop = if q == 0 && !(carry.run && carry.parity) && bs == 0 {
+                        if !carry.in_string { ws } else { 0 }
+                    } else {
+                        let (_, in_s, _) = compact_string_masks(q, bs, &mut carry, px);
+                        ws & !in_s
+                    };
+                    dst = emit_compressed64(p, dst, drop);
+                    at += 64;
+                }
+                if CHECK_UTF8 {
+                    if at < len {
+                        let mut pad = [b' '; 64];
+                        core::ptr::copy_nonoverlapping(src.add(at), pad.as_mut_ptr(), len - at);
+                        let _ = utf8_ck.feed_quad_ptr(pad.as_ptr());
+                    }
+                    if !utf8_ck.finish_ok() {
+                        return Err(cold_utf8_err(src, len, at, dst_base, dst));
+                    }
+                }
+                finish_minify_tail(src, len, at, carry, dst_base, dst, check_eof)
             }
         }
         #[target_feature(enable = "neon,aes")]
-        unsafe fn neon_pmull(
+        unsafe fn neon_pmull<const CHECK_UTF8: bool>(
             src: *const u8,
             len: usize,
             dst: *mut u8,
-            err: &[u8],
             seed: Carry,
             check_eof: bool,
         ) -> Result<usize, JsonParseError> {
             unsafe {
-                neon_loop(src, len, dst, err, seed, check_eof, |x| {
+                neon_loop::<CHECK_UTF8, _>(src, len, dst, seed, check_eof, |x| {
                     vmull_p64(x, !0u64) as u64
                 })
             }
         }
         if crate::detect::aarch64_pmull() {
-            return unsafe { neon_pmull(src, len, dst, err, seed, check_eof) };
+            return unsafe { neon_pmull::<CHECK_UTF8>(src, len, dst, seed, check_eof) };
         }
-        unsafe { neon_loop(src, len, dst, err, seed, check_eof, prefix_xor) }
+        unsafe { neon_loop::<CHECK_UTF8, _>(src, len, dst, seed, check_eof, prefix_xor) }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    pub(super) unsafe fn minify_wasm_raw(
+    pub(super) unsafe fn minify_wasm_raw<const CHECK_UTF8: bool>(
         src: *const u8,
         len: usize,
-        dst: *mut u8,
-        err: &[u8],
+        dst_base: *mut u8,
         seed: Carry,
         check_eof: bool,
     ) -> Result<usize, JsonParseError> {
@@ -808,6 +976,8 @@ mod simd_min {
                 u8x16_splat(b'"'),
                 u8x16_splat(b'\\'),
             );
+            let mut utf8_ck = crate::utf8::wasm::WasmUtf8Checker::new();
+            let (mut dst, mut at, mut carry) = (dst_base, 0usize, seed);
             let pack = |a: v128, b: v128, c: v128, d: v128| {
                 json_scan::fold4(
                     u8x16_bitmask(a),
@@ -816,26 +986,61 @@ mod simd_min {
                     u8x16_bitmask(d),
                 )
             };
-            run_16x4_loop!(
-                src,
-                len,
-                dst,
-                err,
-                seed,
-                check_eof,
-                prefix_xor,
-                pack,
-                |a, b| u8x16_eq(a, b),
-                qv,
-                bsv,
-                |v| u8x16_swizzle(ws_tbl, v128_and(v, nib)),
-                |p| (
+            while at + 64 <= len {
+                let p = src.add(at);
+                let (v0, v1, v2, v3) = (
                     v128_load(p as _),
                     v128_load(p.add(16) as _),
                     v128_load(p.add(32) as _),
-                    v128_load(p.add(48) as _)
-                )
-            )
+                    v128_load(p.add(48) as _),
+                );
+                if CHECK_UTF8 {
+                    let _ = utf8_ck.feed_quad(v0, v1, v2, v3);
+                }
+                let ws = pack(
+                    u8x16_eq(v0, u8x16_swizzle(ws_tbl, v128_and(v0, nib))),
+                    u8x16_eq(v1, u8x16_swizzle(ws_tbl, v128_and(v1, nib))),
+                    u8x16_eq(v2, u8x16_swizzle(ws_tbl, v128_and(v2, nib))),
+                    u8x16_eq(v3, u8x16_swizzle(ws_tbl, v128_and(v3, nib))),
+                );
+                let q = pack(
+                    u8x16_eq(v0, qv),
+                    u8x16_eq(v1, qv),
+                    u8x16_eq(v2, qv),
+                    u8x16_eq(v3, qv),
+                );
+                let bs = pack(
+                    u8x16_eq(v0, bsv),
+                    u8x16_eq(v1, bsv),
+                    u8x16_eq(v2, bsv),
+                    u8x16_eq(v3, bsv),
+                );
+                let drop = if q == 0 && !(carry.run && carry.parity) && bs == 0 {
+                    if !carry.in_string { ws } else { 0 }
+                } else {
+                    let (_, in_s, _) = compact_string_masks(q, bs, &mut carry, prefix_xor);
+                    ws & !in_s
+                };
+                dst = emit_compressed64(p, dst, drop);
+                at += 64;
+            }
+            if CHECK_UTF8 {
+                if at < len {
+                    let mut pad = [b' '; 64];
+                    core::ptr::copy_nonoverlapping(src.add(at), pad.as_mut_ptr(), len - at);
+                    let (v0, v1, v2, v3) = (
+                        v128_load(pad.as_ptr() as _),
+                        v128_load(pad.as_ptr().add(16) as _),
+                        v128_load(pad.as_ptr().add(32) as _),
+                        v128_load(pad.as_ptr().add(48) as _),
+                    );
+                    let _ = utf8_ck.feed_quad(v0, v1, v2, v3);
+                }
+                if !utf8_ck.finish_ok() {
+                    return Err(cold_utf8_err(src, len, at, dst_base, dst));
+                }
+            }
+            finish_minify_tail(src, len, at, carry, dst_base, dst, check_eof)
         }
     }
 }
@@ -1009,5 +1214,68 @@ mod tests {
         reg.push(0x80);
         reg.push(b'"');
         assert!(minify_bytes_checked(&reg).is_err());
+
+        // Verify `esc_parity_pair` matches two sequential `esc_parity_step` calls across edge patterns.
+        let patterns: &[u64] = &[
+            0,
+            1,
+            2,
+            3,
+            7,
+            15,
+            !0u64,
+            !0u64 >> 1,
+            !0u64 << 1,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x8000_0000_0000_0001,
+            0xC000_0000_0000_003F,
+            0xF00F_0FF0_33CC_AA55,
+        ];
+        for &init in &[0u64, 1u64] {
+            for &b0 in patterns {
+                for &b1 in patterns {
+                    let mut pe_ref = init;
+                    let e0_ref = json_scan::esc_parity_step(b0, &mut pe_ref);
+                    let e1_ref = json_scan::esc_parity_step(b1, &mut pe_ref);
+                    let mut pe_got = init;
+                    let (e0_got, e1_got) = json_scan::esc_parity_pair(b0, b1, &mut pe_got);
+                    assert_eq!(
+                        (e0_got, e1_got, pe_got),
+                        (e0_ref, e1_ref, pe_ref),
+                        "esc_parity_pair mismatch init={init} b0={b0:#x} b1={b1:#x}"
+                    );
+                }
+            }
+        }
+
+        // Verify `minify_bytes_checked_in_place` and `minify_par_bytes_checked` across > 256 KiB UTF-8 boundaries.
+        let mut big = Vec::with_capacity(360_000);
+        big.push(b'[');
+        for i in 0..7_000 {
+            if i > 0 {
+                big.extend_from_slice(b" ,\n  ");
+            }
+            big.extend_from_slice(
+                format!("{{ \"k\" : \"🦝 café 日本語 {i}\" , \"v\" : {i} }}").as_bytes(),
+            );
+        }
+        big.push(b']');
+        assert!(big.len() > 262_144);
+        let expected = minify(core::str::from_utf8(&big).unwrap()).unwrap();
+        assert_eq!(minify_par_bytes_checked(&big).unwrap(), expected);
+        let mut ip_checked = big.clone();
+        let n_ip = minify_bytes_checked_in_place(&mut ip_checked).unwrap();
+        assert_eq!(&ip_checked[..n_ip], expected.as_bytes());
+
+        // Inject invalid UTF-8 right across a 4096-byte boundary inside a string.
+        let mut bad_big = big.clone();
+        let mut inject = 4096;
+        while inject < bad_big.len() && bad_big[inject] != b'c' {
+            inject += 1;
+        }
+        bad_big[inject] = 0xFF;
+        assert!(minify_par_bytes_checked(&bad_big).is_err());
+        assert!(minify_bytes_checked_in_place(&mut bad_big).is_err());
     }
 }

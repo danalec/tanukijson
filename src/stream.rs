@@ -389,7 +389,7 @@ where
     let data = std::fs::read(path)?;
     parallel_stream_bytes(&data, f)
 }
-/// Memory-map `path` (on Unix) and run `f(chunk_idx, chunk_bytes)` in parallel across newline-aligned chunks.
+/// Memory-map `path` (on Unix and Windows) and run `f(chunk_idx, chunk_bytes)` in parallel across newline-aligned chunks.
 ///
 /// # Safety
 /// Caller must ensure `path` is not truncated or concurrently modified while mapped.
@@ -398,13 +398,13 @@ where
     T: Send,
     F: Fn(usize, &[u8]) -> Result<T, JsonParseError> + Sync,
 {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let mapped =
             unsafe { crate::mmap::MmapBuf::open(path, crate::mmap::MmapAdvice::Sequential)? };
         parallel_stream_bytes(&mapped, f)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         parallel_stream_file(path, f)
     }

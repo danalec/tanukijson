@@ -5,6 +5,7 @@
 #[cfg(feature = "std")]
 mod imp {
     use crate::index_parser::ParserScratch;
+    #[cfg(not(target_family = "wasm"))]
     use alloc::format;
     use alloc::vec::Vec;
     #[cfg(not(target_family = "wasm"))]

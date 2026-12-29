@@ -126,22 +126,7 @@ impl SelectionMask {
     }
     #[inline]
     pub fn count_ones(&self) -> usize {
-        #[cfg(all(
-            any(target_arch = "x86_64", target_arch = "x86"),
-            target_feature = "sse2"
-        ))]
-        if self.words.len() >= 4 && crate::detect::bmi2_popcnt() {
-            #[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
-            unsafe fn fast(words: &[u64]) -> usize {
-                let mut acc = 0usize;
-                for &w in words {
-                    acc += w.count_ones() as usize;
-                }
-                acc
-            }
-            return unsafe { fast(&self.words) };
-        }
-        self.words.iter().map(|w| w.count_ones() as usize).sum()
+        crate::bpath_prim::csa64_popcnt_words(&self.words) as usize
     }
     #[inline]
     pub fn and_with(&mut self, other: &Self) {
@@ -170,6 +155,142 @@ impl SelectionMask {
             word_idx: 0,
             current: self.words.first().copied().unwrap_or(0),
         }
+    }
+
+    /// Evaluate `strike_masks` across all rows simultaneously using `bpath-rs v0.5.0`'s vertical
+    /// 4-to-3 Carry-Save Adder (`csa64_horizon_sieve_batch`), returning the exact [`SelectionMask`]
+    /// of active rows that incur `<= max_violations` strikes (`9` bitwise ops per 4 masks across
+    /// 64 rows at a time, zero per-row scalar counters).
+    pub fn at_most_violations(
+        strike_masks: &[&SelectionMask],
+        max_violations: u32,
+        active: Option<&SelectionMask>,
+    ) -> Self {
+        let len = active
+            .map(|a| a.len)
+            .or_else(|| strike_masks.first().map(|m| m.len))
+            .unwrap_or(0);
+        if len == 0 {
+            return Self::none(0);
+        }
+        if usize::try_from(max_violations).is_ok_and(|t| strike_masks.len() <= t) {
+            return active.cloned().unwrap_or_else(|| Self::all(len));
+        }
+        let n_words = len.div_ceil(64);
+        let tail = tail_mask(len);
+        let mut out = Self {
+            words: vec![0u64; n_words],
+            len,
+        };
+        const TILE_WORDS: usize = 256;
+        let num_rows = strike_masks.len();
+        let mut matrix = Vec::with_capacity(num_rows * n_words.min(TILE_WORDS));
+        let mut active_tile = [0u64; TILE_WORDS];
+
+        let mut col_base = 0usize;
+        while col_base < n_words {
+            let tile_w = (n_words - col_base).min(TILE_WORDS);
+            for (c, slot) in active_tile[..tile_w].iter_mut().enumerate() {
+                let wi = col_base + c;
+                let base_w = active.map_or(u64::MAX, |a| a.words.get(wi).copied().unwrap_or(0));
+                *slot = if wi + 1 == n_words {
+                    base_w & tail
+                } else {
+                    base_w
+                };
+            }
+            matrix.clear();
+            matrix.resize(num_rows * tile_w, 0);
+            for (r, sm) in strike_masks.iter().enumerate() {
+                let dst_row = &mut matrix[r * tile_w..(r + 1) * tile_w];
+                let avail = sm.words.len().saturating_sub(col_base).min(tile_w);
+                if avail > 0 {
+                    dst_row[..avail].copy_from_slice(&sm.words[col_base..col_base + avail]);
+                }
+            }
+            let _ = crate::bpath_prim::csa64_horizon_sieve_batch(
+                &matrix,
+                tile_w,
+                max_violations,
+                &active_tile[..tile_w],
+                &mut out.words[col_base..col_base + tile_w],
+            );
+            col_base += tile_w;
+        }
+        out.trim_tail();
+        out
+    }
+
+    /// Multi-predicate quorum filter ("at-least-`min_matches`-of-`M`") across 64 rows per word
+    /// via `bpath-rs v0.5.0`'s vertical two's-complement Carry-Save Adder (`csa64_horizon_sieve_batch`).
+    ///
+    /// Returns the exact [`SelectionMask`] of active rows where at least `min_matches` predicates
+    /// in `predicate_masks` have bit `1`.
+    pub fn quorum_at_least(
+        predicate_masks: &[&SelectionMask],
+        min_matches: usize,
+        active: Option<&SelectionMask>,
+    ) -> Self {
+        let len = active
+            .map(|a| a.len)
+            .or_else(|| predicate_masks.first().map(|m| m.len))
+            .unwrap_or(0);
+        if len == 0 {
+            return Self::none(0);
+        }
+        if min_matches == 0 {
+            return active.cloned().unwrap_or_else(|| Self::all(len));
+        }
+        let m = predicate_masks.len();
+        if min_matches > m {
+            return Self::none(len);
+        }
+        let max_misses = (m - min_matches) as u32;
+        let n_words = len.div_ceil(64);
+        let tail = tail_mask(len);
+        let mut out = Self {
+            words: vec![0u64; n_words],
+            len,
+        };
+        const TILE_WORDS: usize = 256;
+        let mut miss_matrix = Vec::with_capacity(m * n_words.min(TILE_WORDS));
+        let mut active_tile = [0u64; TILE_WORDS];
+
+        let mut col_base = 0usize;
+        while col_base < n_words {
+            let tile_w = (n_words - col_base).min(TILE_WORDS);
+            for (c, slot) in active_tile[..tile_w].iter_mut().enumerate() {
+                let wi = col_base + c;
+                let base_w = active.map_or(u64::MAX, |a| a.words.get(wi).copied().unwrap_or(0));
+                *slot = if wi + 1 == n_words {
+                    base_w & tail
+                } else {
+                    base_w
+                };
+            }
+            miss_matrix.clear();
+            miss_matrix.resize(m * tile_w, u64::MAX);
+            for (r, pm) in predicate_masks.iter().enumerate() {
+                let dst_row = &mut miss_matrix[r * tile_w..(r + 1) * tile_w];
+                let avail = pm.words.len().saturating_sub(col_base).min(tile_w);
+                for (dst, &src) in dst_row[..avail]
+                    .iter_mut()
+                    .zip(&pm.words[col_base..col_base + avail])
+                {
+                    *dst = !src;
+                }
+            }
+            let _ = crate::bpath_prim::csa64_horizon_sieve_batch(
+                &miss_matrix,
+                tile_w,
+                max_misses,
+                &active_tile[..tile_w],
+                &mut out.words[col_base..col_base + tile_w],
+            );
+            col_base += tile_w;
+        }
+        out.trim_tail();
+        out
     }
 }
 
@@ -1448,6 +1569,128 @@ impl ColumnBatch {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fold_top_k_ord(
+        &self,
+        col: usize,
+        sel: &SelectionMask,
+        kind: ColKind,
+        k: usize,
+        descending: bool,
+        has_floor: &mut bool,
+        floor: &mut u64,
+        heap: &mut crate::bpath_prim::Heap4<()>,
+    ) {
+        if k == 0 || self.len == 0 {
+            return;
+        }
+        let valid = &self.validity[col];
+        let nw = sel.words.len().min(valid.len()).min(self.len.div_ceil(64));
+        let (mut hf, mut fl) = (*has_floor, *floor);
+        match (kind, &self.cols[col]) {
+            (ColKind::U64, ColumnData::U64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        let v = vals[base + bi];
+                        let key = if descending { v } else { !v };
+                        heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                    }
+                }
+            }
+            (ColKind::U64, ColumnData::I64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        if let Ok(v) = u64::try_from(vals[base + bi]) {
+                            let key = if descending { v } else { !v };
+                            heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                        }
+                    }
+                }
+            }
+            (ColKind::I64, ColumnData::I64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        let ord = crate::bpath_prim::i64_to_ord64(vals[base + bi]);
+                        let key = if descending { ord } else { !ord };
+                        heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                    }
+                }
+            }
+            (ColKind::I64, ColumnData::U64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        if let Ok(v) = i64::try_from(vals[base + bi]) {
+                            let ord = crate::bpath_prim::i64_to_ord64(v);
+                            let key = if descending { ord } else { !ord };
+                            heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                        }
+                    }
+                }
+            }
+            (ColKind::F64, ColumnData::F64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        let v = vals[base + bi];
+                        if !v.is_nan() {
+                            let ord = crate::bpath_prim::f64_to_ord64(v);
+                            let key = if descending { ord } else { !ord };
+                            heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                        }
+                    }
+                }
+            }
+            (ColKind::F64, ColumnData::I64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        let ord = crate::bpath_prim::f64_to_ord64(vals[base + bi] as f64);
+                        let key = if descending { ord } else { !ord };
+                        heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                    }
+                }
+            }
+            (ColKind::F64, ColumnData::U64(vals)) => {
+                for (wi, &vw) in valid.iter().enumerate().take(nw) {
+                    let mut m = sel.words[wi] & vw;
+                    let base = wi << 6;
+                    while m != 0 {
+                        let bi = m.trailing_zeros() as usize;
+                        m &= m.wrapping_sub(1);
+                        let ord = crate::bpath_prim::f64_to_ord64(vals[base + bi] as f64);
+                        let key = if descending { ord } else { !ord };
+                        heap.push_top_k_with_floor(k, &mut hf, &mut fl, key, ());
+                    }
+                }
+            }
+            _ => {}
+        }
+        *has_floor = hf;
+        *floor = fl;
+    }
+
     /// Return the top-`k` `u64` values (sorted descending when `descending == true`, ascending
     /// otherwise) over rows selected by `sel`, powered by `bpath`'s SoA 4-ary `Heap4`.
     pub fn top_k_u64(
@@ -1461,38 +1704,17 @@ impl ColumnBatch {
             return Vec::new();
         }
         let mut heap = crate::bpath_prim::Heap4::<()>::with_capacity(k);
-        let valid = &self.validity[col];
-        let nw = sel.words.len().min(valid.len()).min(self.len.div_ceil(64));
-        match &self.cols[col] {
-            ColumnData::U64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        let v = vals[base + bi];
-                        let key = if descending { v } else { !v };
-                        heap.push_top_k(k, key, ());
-                    }
-                }
-            }
-            ColumnData::I64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        if let Ok(v) = u64::try_from(vals[base + bi]) {
-                            let key = if descending { v } else { !v };
-                            heap.push_top_k(k, key, ());
-                        }
-                    }
-                }
-            }
-            _ => return Vec::new(),
-        }
+        let (mut hf, mut fl) = (false, 0u64);
+        self.fold_top_k_ord(
+            col,
+            sel,
+            ColKind::U64,
+            k,
+            descending,
+            &mut hf,
+            &mut fl,
+            &mut heap,
+        );
         let mut out = Vec::with_capacity(heap.len());
         while let Some((key, ())) = heap.pop() {
             out.push(if descending { key } else { !key });
@@ -1513,39 +1735,17 @@ impl ColumnBatch {
             return Vec::new();
         }
         let mut heap = crate::bpath_prim::Heap4::<()>::with_capacity(k);
-        let valid = &self.validity[col];
-        let nw = sel.words.len().min(valid.len()).min(self.len.div_ceil(64));
-        match &self.cols[col] {
-            ColumnData::I64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        let ord = crate::bpath_prim::i64_to_ord64(vals[base + bi]);
-                        let key = if descending { ord } else { !ord };
-                        heap.push_top_k(k, key, ());
-                    }
-                }
-            }
-            ColumnData::U64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        if let Ok(v) = i64::try_from(vals[base + bi]) {
-                            let ord = crate::bpath_prim::i64_to_ord64(v);
-                            let key = if descending { ord } else { !ord };
-                            heap.push_top_k(k, key, ());
-                        }
-                    }
-                }
-            }
-            _ => return Vec::new(),
-        }
+        let (mut hf, mut fl) = (false, 0u64);
+        self.fold_top_k_ord(
+            col,
+            sel,
+            ColKind::I64,
+            k,
+            descending,
+            &mut hf,
+            &mut fl,
+            &mut heap,
+        );
         let mut out = Vec::with_capacity(heap.len());
         while let Some((key, ())) = heap.pop() {
             let ord = if descending { key } else { !key };
@@ -1568,54 +1768,17 @@ impl ColumnBatch {
             return Vec::new();
         }
         let mut heap = crate::bpath_prim::Heap4::<()>::with_capacity(k);
-        let valid = &self.validity[col];
-        let nw = sel.words.len().min(valid.len()).min(self.len.div_ceil(64));
-        macro_rules! push_f {
-            ($v:expr) => {{
-                let v: f64 = $v;
-                if !v.is_nan() {
-                    let ord = crate::bpath_prim::f64_to_ord64(v);
-                    let key = if descending { ord } else { !ord };
-                    heap.push_top_k(k, key, ());
-                }
-            }};
-        }
-        match &self.cols[col] {
-            ColumnData::F64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        push_f!(vals[base + bi]);
-                    }
-                }
-            }
-            ColumnData::I64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        push_f!(vals[base + bi] as f64);
-                    }
-                }
-            }
-            ColumnData::U64(vals) => {
-                for (wi, &vw) in valid.iter().enumerate().take(nw) {
-                    let mut m = sel.words[wi] & vw;
-                    let base = wi << 6;
-                    while m != 0 {
-                        let bi = m.trailing_zeros() as usize;
-                        m &= m.wrapping_sub(1);
-                        push_f!(vals[base + bi] as f64);
-                    }
-                }
-            }
-            _ => return Vec::new(),
-        }
+        let (mut hf, mut fl) = (false, 0u64);
+        self.fold_top_k_ord(
+            col,
+            sel,
+            ColKind::F64,
+            k,
+            descending,
+            &mut hf,
+            &mut fl,
+            &mut heap,
+        );
         let mut out = Vec::with_capacity(heap.len());
         while let Some((key, ())) = heap.pop() {
             let ord = if descending { key } else { !key };
@@ -3204,5 +3367,66 @@ unsafe fn simd_u8_eq_avx512(
             sel.words[wi] = cur & m;
         }
         sel.trim_tail();
+    }
+}
+
+#[cfg(test)]
+mod csa64_quorum_tests {
+    use super::*;
+
+    #[test]
+    fn selection_mask_quorum_and_violations_match_scalar_across_tiles() {
+        for &n_rows in &[0usize, 1, 63, 64, 65, 513, 16_500] {
+            let m_preds = 11usize;
+            let mut preds = Vec::with_capacity(m_preds);
+            for p in 0..m_preds {
+                let mut sm = SelectionMask::none(n_rows);
+                for r in 0..n_rows {
+                    if ((r.wrapping_mul(17) ^ p.wrapping_mul(31)) % (p + 2)) == 0 {
+                        sm.set(r);
+                    }
+                }
+                preds.push(sm);
+            }
+            let mut active = SelectionMask::none(n_rows);
+            for r in 0..n_rows {
+                if (r % 3) != 1 {
+                    active.set(r);
+                }
+            }
+            let refs: Vec<&SelectionMask> = preds.iter().collect();
+
+            for min_k in [0usize, 1, 3, 6, 11, 12] {
+                let got_all = SelectionMask::quorum_at_least(&refs, min_k, None);
+                let got_act = SelectionMask::quorum_at_least(&refs, min_k, Some(&active));
+                let mut exp_all = SelectionMask::none(n_rows);
+                let mut exp_act = SelectionMask::none(n_rows);
+                for r in 0..n_rows {
+                    let hits = preds.iter().filter(|pm| pm.is_set(r)).count();
+                    if hits >= min_k {
+                        exp_all.set(r);
+                        if active.is_set(r) {
+                            exp_act.set(r);
+                        }
+                    }
+                }
+                assert_eq!(got_all, exp_all, "n_rows={n_rows} min_k={min_k}");
+                assert_eq!(got_act, exp_act, "n_rows={n_rows} min_k={min_k} active");
+            }
+
+            for max_v in [0u32, 1, 4, 10, 11] {
+                let got_v = SelectionMask::at_most_violations(&refs, max_v, Some(&active));
+                let mut exp_v = SelectionMask::none(n_rows);
+                for r in 0..n_rows {
+                    if active.is_set(r) {
+                        let v = preds.iter().filter(|pm| pm.is_set(r)).count() as u32;
+                        if v <= max_v {
+                            exp_v.set(r);
+                        }
+                    }
+                }
+                assert_eq!(got_v, exp_v, "n_rows={n_rows} max_v={max_v}");
+            }
+        }
     }
 }

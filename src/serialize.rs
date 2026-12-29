@@ -372,10 +372,40 @@ pub(crate) fn escape_seq(b: u8, buf: &mut [u8; 6]) -> &[u8] {
         buf
     }
 }
+#[cfg(feature = "std")]
+type RawFlushFn = unsafe fn(*mut (), &[u8]) -> std::io::Result<()>;
+
+#[cfg(feature = "std")]
+pub(crate) struct RawSinkState {
+    ctx: *mut (),
+    flush_fn: RawFlushFn,
+    io_err: Option<std::io::Error>,
+}
+
+#[cfg(feature = "std")]
+impl RawSinkState {
+    #[inline]
+    pub(crate) fn new<W: std::io::Write>(writer: &mut W) -> Self {
+        unsafe fn flush_trampoline<W: std::io::Write>(
+            ctx: *mut (),
+            bytes: &[u8],
+        ) -> std::io::Result<()> {
+            unsafe { (&mut *(ctx as *mut W)).write_all(bytes) }
+        }
+        Self {
+            ctx: writer as *mut W as *mut (),
+            flush_fn: flush_trampoline::<W>,
+            io_err: None,
+        }
+    }
+}
+
 pub(crate) struct RawBuf<'a> {
     vec: &'a mut Vec<u8>,
     pub(crate) ptr: *mut u8,
     pub(crate) end: *mut u8,
+    #[cfg(feature = "std")]
+    sink: Option<&'a mut RawSinkState>,
 }
 macro_rules! rawbuf_num_writers {
     ($($fn_name:ident($ty:ty, $slack:expr, $ptr_fn:ident)),* $(,)?) => {$(
@@ -391,6 +421,8 @@ impl<'a> RawBuf<'a> {
             ptr: unsafe { vec.as_mut_ptr().add(base_len) },
             end: unsafe { vec.as_mut_ptr().add(vec.capacity()) },
             vec,
+            #[cfg(feature = "std")]
+            sink: None,
         }
     }
     #[inline(always)]
@@ -403,6 +435,25 @@ impl<'a> RawBuf<'a> {
             ptr: unsafe { vec.as_mut_ptr().add(base_len) },
             end: unsafe { vec.as_mut_ptr().add(vec.capacity()) },
             vec,
+            #[cfg(feature = "std")]
+            sink: None,
+        }
+    }
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn with_sink(
+        vec: &'a mut Vec<u8>,
+        sink: &'a mut RawSinkState,
+        chunk_cap: usize,
+    ) -> Self {
+        vec.clear();
+        let cap = chunk_cap.max(4096);
+        vec.reserve(cap.saturating_add(256));
+        Self {
+            ptr: vec.as_mut_ptr(),
+            end: unsafe { vec.as_mut_ptr().add(vec.capacity()) },
+            vec,
+            sink: Some(sink),
         }
     }
     #[inline(always)]
@@ -415,10 +466,32 @@ impl<'a> RawBuf<'a> {
     #[inline(never)]
     fn grow(&mut self, need: usize) {
         let written = (self.ptr as usize) - (self.vec.as_ptr() as usize);
+        #[cfg(feature = "std")]
+        if let Some(sink) = self.sink.as_deref_mut() {
+            if written > 0 {
+                if sink.io_err.is_none() {
+                    let slice = unsafe { core::slice::from_raw_parts(self.vec.as_ptr(), written) };
+                    if let Err(e) = unsafe { (sink.flush_fn)(sink.ctx, slice) } {
+                        sink.io_err = Some(e);
+                    }
+                }
+                self.ptr = self.vec.as_mut_ptr();
+            }
+            if self.vec.capacity() < need.saturating_add(128) {
+                unsafe { self.vec.set_len(0) };
+                self.vec.reserve(need.saturating_add(128));
+                self.ptr = self.vec.as_mut_ptr();
+                self.end = unsafe { self.vec.as_mut_ptr().add(self.vec.capacity()) };
+            }
+            if (self.end as usize).wrapping_sub(self.ptr as usize) < need {
+                unsafe { core::hint::unreachable_unchecked() };
+            }
+            return;
+        }
         unsafe { self.vec.set_len(written) };
         self.vec.reserve(need.saturating_add(128));
         self.ptr = unsafe { self.vec.as_mut_ptr().add(written) };
-        self.end = unsafe { self.vec.as_mut_ptr().add(self.vec.capacity()) };
+        self.end = unsafe { self.vec.as_mut_ptr().add(vec_cap(self.vec)) };
         if (self.end as usize).wrapping_sub(self.ptr as usize) < need {
             // SAFETY: `Vec::reserve(need + 128)` guarantees `capacity() - written >= need + 128 >= need`.
             unsafe { core::hint::unreachable_unchecked() };
@@ -494,6 +567,26 @@ impl<'a> RawBuf<'a> {
                 .set_len((self.ptr as usize) - (self.vec.as_ptr() as usize))
         };
     }
+    #[cfg(feature = "std")]
+    #[inline]
+    pub(crate) fn finish_writer(self) -> std::io::Result<()> {
+        let written = (self.ptr as usize) - (self.vec.as_ptr() as usize);
+        unsafe { self.vec.set_len(0) };
+        if let Some(sink) = self.sink {
+            if let Some(e) = sink.io_err.take() {
+                return Err(e);
+            }
+            if written > 0 {
+                let slice = unsafe { core::slice::from_raw_parts(self.vec.as_ptr(), written) };
+                unsafe { (sink.flush_fn)(sink.ctx, slice) }?;
+            }
+        }
+        Ok(())
+    }
+}
+#[inline(always)]
+fn vec_cap(v: &Vec<u8>) -> usize {
+    v.capacity()
 }
 #[inline(always)]
 unsafe fn finish_quote_only_colon<const COLON: bool>(out: &mut RawBuf<'_>, mut p: *mut u8) {

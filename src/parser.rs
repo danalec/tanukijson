@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! JSON parser & serializer entry points (RFC 8259 compliant, `std`).
+//! JSON parser & serializer entry points (RFC 8259 compliant, `#![no_std] + alloc` and `std`).
 //!
 //! Parsing delegates to [`super::index_parser`]; serialization uses the internal `serialize` engine.
 #[cfg(feature = "dom")]

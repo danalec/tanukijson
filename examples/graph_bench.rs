@@ -16,10 +16,11 @@ fn main() {
     use std::fmt::Write as _;
     use std::time::Instant;
     use tanukijson::graph::{
-        GeoMetric, JsonGraph, PiecewiseLinearProfile, TurnRule, TurnTable, backend_name,
-        detected_kernel_name,
+        CsrGraph, GeoMetric, JsonGraph, Options, PiecewiseLinearProfile, SignedJsonGraph,
+        TeslaValveConfig, TurnRule, TurnTable, backend_name, detected_kernel_name,
     };
-    use tanukijson::tesla::{JsonMask, PackBuilder};
+    use tanukijson::tesla::{JsonMask, PackBuilder, build_query512_any};
+    use tanukijson::venturi::SelectionMask;
 
     println!(
         "=== tanukijson::graph benchmark (backend: {}, kernel: {}) ===",
@@ -372,5 +373,238 @@ fn main() {
         s_au.pruned_docs,
         st_auto.manifest().docs_meta.len(),
         s_au.bytes_read as f64 / (1024.0 * 1024.0)
+    );
+
+    let t_fps = Instant::now();
+    let fps = g.fps_waypoints(0, 16).unwrap();
+    let dt_fps = t_fps.elapsed();
+
+    let t_bc = Instant::now();
+    let bc = g.brandes_betweenness(&sources, 3000.0, false).unwrap();
+    let dt_bc = t_bc.elapsed();
+    let peak_bc = bc.iter().copied().fold(0.0_f64, f64::max);
+
+    let (_, phi0, _) = g.sssp(0).unwrap();
+    let t_tv = Instant::now();
+    let (gtv, tv_stats) = g
+        .tesla_valve_graph(&phi0, &TeslaValveConfig::default())
+        .unwrap();
+    let dio = gtv.diodicity(&[0], &[side * side - 1]).unwrap();
+    let dt_tv = t_tv.elapsed();
+
+    let t_vj = Instant::now();
+    let (_, vj_stats) = g.venturi_throat_join(&sources, &targets).unwrap();
+    let dt_vj = t_vj.elapsed();
+
+    println!("\n[4] bpath-rs v0.5.0 Analytics & Tesla/Venturi Fluidics (50k grid):");
+    println!(
+        "    fps_waypoints(16): {:.2} ms ({} settled) | brandes_betweenness(64 seeds, R=3000): {:.2} ms (peak={peak_bc:.1})",
+        dt_fps.as_secs_f64() * 1e3,
+        fps.settled_count,
+        dt_bc.as_secs_f64() * 1e3,
+    );
+    println!(
+        "    tesla_valve + diodicity: {:.2} ms (rectified={} arcs, ratio={:.2}x, eff={:.3}) | venturi_throat_join(64x64): {:.2} ms ({} solves)",
+        dt_tv.as_secs_f64() * 1e3,
+        tv_stats.rectified_arcs,
+        dio.diodicity_ratio,
+        dio.rectification_efficiency,
+        dt_vj.as_secs_f64() * 1e3,
+        vj_stats.graph_solves_executed,
+    );
+
+    // [5] Wave 2: CSA64 Quorum Sieve, O(1) Dynamic Closures + 0 ns ALT, Theorem-52 Hub-Rendezvous,
+    //     Zero-Alloc Batch Solvers, SignedJsonGraph (SPFA + Johnson), and Dual-Edge Bi-MitM RCSPP.
+    let n_mask_rows = 262_144usize;
+    let m_preds = 16usize;
+    let pred_masks: Vec<SelectionMask> = (0..m_preds)
+        .map(|p| {
+            let mut sm = SelectionMask::none(n_mask_rows);
+            let words = sm.words.len();
+            for (wi, slot) in sm.words.iter_mut().enumerate().take(words) {
+                *slot = (wi as u64)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .rotate_left((p * 7) as u32);
+            }
+            sm
+        })
+        .collect();
+    let pred_refs: Vec<&SelectionMask> = pred_masks.iter().collect();
+    let t_q_csa = Instant::now();
+    let mut csa_ones = 0usize;
+    for _ in 0..50 {
+        let qm = SelectionMask::quorum_at_least(&pred_refs, 10, None);
+        csa_ones = qm.count_ones();
+    }
+    let dt_q_csa = t_q_csa.elapsed().as_secs_f64() * 1e3 / 50.0;
+
+    let t_q_scalar = Instant::now();
+    let mut scalar_ones = 0usize;
+    for r in 0..n_mask_rows {
+        let mut hits = 0usize;
+        for pm in &pred_masks {
+            hits += usize::from(pm.is_set(r));
+        }
+        if hits >= 10 {
+            scalar_ones += 1;
+        }
+    }
+    let dt_q_scalar = t_q_scalar.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(csa_ones, scalar_ones);
+
+    let qs5 = build_query512_any(&[
+        "auth_worker",
+        "ingest_router",
+        "cache_sweeper",
+        "metrics_sink",
+        "routine_heartbeat",
+    ])
+    .unwrap();
+    let t_tq = Instant::now();
+    let (_, st_tq) = st_auto
+        .block_query_quorum(&qs5, 3, None, |_, _, _, _| Option::<()>::None)
+        .unwrap();
+    let dt_tq = t_tq.elapsed().as_secs_f64() * 1e3;
+
+    // Dynamic O(1) street closure + Bi-ALT vs full CsrGraph rebuild + Landmarks rebuild
+    let mut g_dyn = g.clone();
+    let mid_u = center;
+    let mid_v = center + 1;
+    let dyn_iters = 200usize;
+    let t_dyn = Instant::now();
+    let mut dyn_cost = 0.0;
+    for step in 0..dyn_iters {
+        if step % 2 == 0 {
+            let _ = g_dyn.close_undirected_edge(mid_u, mid_v).unwrap();
+        } else {
+            let _ = g_dyn
+                .set_undirected_edge_weight(mid_u, mid_v, 120.0)
+                .unwrap();
+        }
+        let (c, _) = g_dyn
+            .shortest_path_bidirectional_alt(&landmarks, 0, side * side - 1)
+            .unwrap()
+            .unwrap();
+        dyn_cost = c;
+    }
+    let dt_dyn_step = t_dyn.elapsed().as_secs_f64() * 1e3 / dyn_iters as f64;
+
+    let base_csr = g.base_csr();
+    let base_off = base_csr.offsets();
+    let base_edg = base_csr.edges();
+    let n_nodes = g.num_nodes() as usize;
+    let t_rebuild = Instant::now();
+    let mut rebuilt_off = Vec::with_capacity(n_nodes + 1);
+    let mut rebuilt_edg = Vec::with_capacity(base_edg.len());
+    rebuilt_off.push(0u32);
+    for u in 0..n_nodes {
+        let s = base_off[u] as usize;
+        let e = base_off[u + 1] as usize;
+        let u32_id = u as u32;
+        for &arc in &base_edg[s..e] {
+            if !((u32_id == mid_u && arc.v == mid_v) || (u32_id == mid_v && arc.v == mid_u)) {
+                rebuilt_edg.push(arc);
+            }
+        }
+        rebuilt_off.push(rebuilt_edg.len() as u32);
+    }
+    let rebuilt_csr = CsrGraph::from_raw_csr(g.num_nodes(), rebuilt_off, rebuilt_edg).unwrap();
+    let rebuilt_g = JsonGraph::from_csr(rebuilt_csr, false);
+    let rebuilt_lm = rebuilt_g.build_landmarks(16).unwrap();
+    let _ = rebuilt_g
+        .shortest_path_bidirectional_alt(&rebuilt_lm, 0, side * side - 1)
+        .unwrap();
+    let dt_full_rebuild = t_rebuild.elapsed().as_secs_f64() * 1e3;
+
+    // Bounded OD: unilateral `od_cost_matrix_flat_into` vs Theorem-52 `od_cost_matrix_rendezvous_into` (`64x64`, `budget = 4000`, matching Section [1])
+    let mut flat_64 = vec![0.0_f64; sources.len() * targets.len()];
+    let t_od_uni = Instant::now();
+    g.od_cost_matrix_flat_into(&sources, &targets, 4000.0, &mut flat_64)
+        .unwrap();
+    let dt_od_uni = t_od_uni.elapsed().as_secs_f64() * 1e3;
+
+    let mut rdv_64 = vec![0.0_f64; sources.len() * targets.len()];
+    let t_od_rdv = Instant::now();
+    g.od_cost_matrix_rendezvous_into(&sources, &targets, 4000.0, &mut rdv_64)
+        .unwrap();
+    let dt_od_rdv = t_od_rdv.elapsed().as_secs_f64() * 1e3;
+    let rdv_hits = rdv_64.iter().filter(|x| x.is_finite()).count();
+    for i in 0..flat_64.len() {
+        if flat_64[i].is_finite() || rdv_64[i].is_finite() {
+            assert!((flat_64[i] - rdv_64[i]).abs() < 1e-9);
+        }
+    }
+
+    let od_s128: Vec<u32> = (0..128u32).map(|k| (k * 389) % (side * side)).collect();
+
+    // Batch SSSP (`f64` & `CompactGraph f32`) + k-NN CSR
+    let batch_srcs = &sources[..16];
+    let mut batch_f64 = vec![0.0_f64; batch_srcs.len() * (g.num_nodes() as usize)];
+    let t_bf64 = Instant::now();
+    g.solve_batch_into(batch_srcs, &Options::default(), -1, &mut batch_f64, None)
+        .unwrap();
+    let dt_bf64 = t_bf64.elapsed().as_secs_f64() * 1e3;
+
+    let mut batch_f32 = vec![0.0_f32; batch_srcs.len() * (g.num_nodes() as usize)];
+    let t_bf32 = Instant::now();
+    g.solve_batch_compact_into(batch_srcs, -1, &mut batch_f32, None)
+        .unwrap();
+    let dt_bf32 = t_bf32.elapsed().as_secs_f64() * 1e3;
+
+    let t_knn = Instant::now();
+    let knn_csr = g.knn_csr(&od_s128, 16, f64::INFINITY, false).unwrap();
+    let dt_knn = t_knn.elapsed().as_secs_f64() * 1e3;
+
+    // SignedJsonGraph (5,000 nodes DAG-like signed lattice with negative discount edges)
+    let mut signed_nd = String::with_capacity(512 * 1024);
+    for r in 0..50u32 {
+        for c in 0..100u32 {
+            let u = r * 100 + c;
+            if c + 1 < 100 {
+                let w: f64 = if (u % 11) == 0 { -2.5 } else { 8.0 };
+                let _ = writeln!(signed_nd, "{{\"u\":{u},\"v\":{},\"w\":{w:.1}}}", u + 1);
+            }
+            if r + 1 < 50 {
+                let w: f64 = if (u % 17) == 0 { -1.5 } else { 7.0 };
+                let _ = writeln!(signed_nd, "{{\"u\":{u},\"v\":{},\"w\":{w:.1}}}", u + 100);
+            }
+        }
+    }
+    let t_sg = Instant::now();
+    let sg = SignedJsonGraph::from_ndjson_u32_edges(&signed_nd, "/u", "/v", Some("/w")).unwrap();
+    let dt_sg_build = t_sg.elapsed().as_secs_f64() * 1e3;
+    let t_sg_q = Instant::now();
+    let (sg_cost, _) = sg.shortest_path(0, 4999).unwrap().unwrap();
+    let dt_sg_q = t_sg_q.elapsed().as_secs_f64() * 1e3;
+
+    println!("\n[5] Wave 2 bpath-rs Optimizations:");
+    println!(
+        "    Venturi CSA64 quorum (262k rows x 16 preds, >=10): {:.3} ms vs {:.3} ms scalar ({:.1}x) | hits={csa_ones} | Tesla quorum blocks pruned={}",
+        dt_q_csa,
+        dt_q_scalar,
+        dt_q_scalar / dt_q_csa.max(1e-9),
+        st_tq.pruned_docs,
+    );
+    let _ = dt_tq;
+    println!(
+        "    Dynamic O(1) closure + Bi-ALT: {:.3} ms/step (0 ns rebuild, cost={dyn_cost:.0}) vs {:.2} ms full CSR+Landmarks rebuild ({:.0}x)",
+        dt_dyn_step,
+        dt_full_rebuild,
+        dt_full_rebuild / dt_dyn_step.max(1e-9),
+    );
+    println!(
+        "    Theorem-52 Hub-Rendezvous OD (64x64, R=4000): {:.2} ms vs {:.2} ms unilateral ({:.2}x, hits={rdv_hits})",
+        dt_od_rdv,
+        dt_od_uni,
+        dt_od_uni / dt_od_rdv.max(1e-9),
+    );
+    println!(
+        "    solve_batch(16x50k): f64 {:.2} ms | Compact f32 {:.2} ms | knn_csr(128x16): {:.2} ms (nnz={}) | SignedJsonGraph(5k) build {:.2} ms, sp {:.3} ms (cost={sg_cost:.1})",
+        dt_bf64,
+        dt_bf32,
+        dt_knn,
+        knn_csr.indices.len(),
+        dt_sg_build,
+        dt_sg_q,
     );
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Owned JSON `Value` handles and SoA `Arena` storage (`std`).
+//! Owned JSON `Value` handles and SoA `Arena` storage (`#![no_std] + alloc` and `std`).
 #[cfg(feature = "dom")]
 use super::intern::{KnownKey, StringIndex};
 use alloc::string::String;
@@ -291,6 +291,56 @@ impl Arena {
     }
     pub fn object_get_known(&self, obj_idx: usize, key: &KnownKey<'_>) -> Option<Value> {
         self.object_get_hash(obj_idx, key.hash(), key.as_str())
+    }
+    #[inline]
+    fn object_get_ref(&self, obj_idx: usize, key: &str) -> Option<&Value> {
+        let key_idx =
+            self.index
+                .lookup(self.index.hash_of(key.as_bytes()), key, &self.strings)? as u32;
+        let (ks, vs) = self.object_entries(obj_idx);
+        let pos = if ks.len() <= 16 {
+            crate::tape::find_u32_pos(ks, key_idx)?
+        } else {
+            ks.binary_search(&key_idx).ok()?
+        };
+        Some(&vs[pos])
+    }
+}
+#[cfg(feature = "dom")]
+const NULL_ARENA_VALUE: Value = Value::Null;
+#[cfg(feature = "dom")]
+impl core::str::FromStr for Arena {
+    type Err = crate::parser::JsonParseError;
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        crate::parser::parse(s)
+    }
+}
+#[cfg(feature = "dom")]
+impl core::ops::Index<&str> for Arena {
+    type Output = Value;
+    #[inline]
+    fn index(&self, key: &str) -> &Self::Output {
+        match self.root {
+            Value::Object(obj_idx) => self
+                .object_get_ref(obj_idx, key)
+                .unwrap_or(&NULL_ARENA_VALUE),
+            _ => &NULL_ARENA_VALUE,
+        }
+    }
+}
+#[cfg(feature = "dom")]
+impl core::ops::Index<usize> for Arena {
+    type Output = Value;
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        match self.root {
+            Value::Array(arr_idx) => self
+                .get_array(arr_idx)
+                .get(index)
+                .unwrap_or(&NULL_ARENA_VALUE),
+            _ => &NULL_ARENA_VALUE,
+        }
     }
 }
 #[cfg(feature = "dom")]

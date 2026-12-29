@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Stage 2 of the tanukijson two-stage parser: single-pass Stage-2 parsers for `Arena`, [`Tape`], and `FlatArena` (`std`).
+//! Stage 2 of the tanukijson two-stage parser: single-pass Stage-2 parsers for `Arena`, [`Tape`], and `FlatArena` (`#![no_std] + alloc` and `std`).
 use super::json_scan::{self, CompactIndex, SlimBitmasks};
 use super::parser::JsonParseError;
 use super::tape::Tape;
@@ -90,7 +90,7 @@ fn stage1_scan_impl(
         json_scan::scan_tokens_only_into(bytes, &mut scratch.index);
     }
     if scratch.index.end_in_string {
-        return Err(error_at_static(bytes, 0, "Unterminated string"));
+        return Err(unterminated_string_error(bytes, &scratch.index));
     }
     if scratch.index.tokens.is_empty() {
         return Err(error_at_static(
@@ -748,17 +748,73 @@ pub(crate) fn error_at(bytes: &[u8], pos: usize, msg: impl Into<String>) -> Json
         col,
     }
 }
+#[inline]
+pub(crate) fn count_newlines_fast(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let w = u64::from_le(unsafe { (bytes.as_ptr().add(at) as *const u64).read_unaligned() })
+            ^ 0x0A0A_0A0A_0A0A_0A0A;
+        let z = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        count += z.count_ones() as usize;
+        at += 8;
+    }
+    while at < bytes.len() {
+        count += usize::from(bytes[at] == b'\n');
+        at += 1;
+    }
+    count
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unterminated_string_error(bytes: &[u8], index: &CompactIndex) -> JsonParseError {
+    let open_pos = index
+        .tokens
+        .iter()
+        .rev()
+        .copied()
+        .find(|&p| bytes.get(p as usize) == Some(&b'"'))
+        .map_or(bytes.len(), |p| p as usize);
+    error_at_static(bytes, open_pos, "Unterminated string")
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn adjust_window_parse_error(mut err: JsonParseError, prefix: &[u8]) -> JsonParseError {
+    if prefix.is_empty() || err.line == 0 {
+        return err;
+    }
+    let prior_lines = count_newlines_fast(prefix);
+    if err.line == 1 && prefix.last() != Some(&b'\n') {
+        let line_start = prefix
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let extra_cols = prefix[line_start..]
+            .iter()
+            .filter(|&&b| (b & 0xC0) != 0x80)
+            .count();
+        err.col = err.col.saturating_add(extra_cols);
+    }
+    err.line = err.line.saturating_add(prior_lines);
+    err
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn error_at_static(bytes: &[u8], pos: usize, msg: &'static str) -> JsonParseError {
     error_at(bytes, pos, msg)
 }
-fn line_col(bytes: &[u8], pos: usize) -> (usize, usize) {
-    bytes[..pos.min(bytes.len())]
+pub(crate) fn line_col(bytes: &[u8], pos: usize) -> (usize, usize) {
+    let head = &bytes[..pos.min(bytes.len())];
+    let line_start = head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let line = 1 + count_newlines_fast(&head[..line_start]);
+    let col = 1 + head[line_start..]
         .iter()
-        .fold((1usize, 1usize), |(l, c), &b| {
-            if b == b'\n' { (l + 1, 1) } else { (l, c + 1) }
-        })
+        .filter(|&&b| (b & 0xC0) != 0x80)
+        .count();
+    (line, col)
 }
 #[cfg(test)]
 mod tests {

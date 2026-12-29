@@ -10,7 +10,7 @@
 //!   with branchless SIMD filters and aggregations ([`project_ndjson`], [`project_ndjson_par`],
 //!   [`project_stream`], [`project_stream_par`], [`project_document`]).
 //! - **Tier 2 (Storage Tier):** [`VenturiStore`] shredded columnar `.tvs` stripes
-//!   (`InMemory`, `DiskFile` + `BoundedFilePool`, `#[cfg(unix)] Mmap`) with typed [`ZoneMap`]s
+//!   (`InMemory`, `DiskFile` + `BoundedFilePool`, `#[cfg(any(unix, windows))] Mmap`) with typed [`ZoneMap`]s
 //!   (512-bit Bloom / `JsonSig512`), lossless `_residual` fallback, append-only hot tail,
 //!   and on-demand Lazy Cracking.
 //!
@@ -1138,7 +1138,7 @@ mod tests {
             assert_eq!(miss_st.bytes_read, 0);
             assert_eq!(hole_st.bytes_read, 0);
 
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 // SAFETY: `disk_dir` is dedicated to this test and immutable for mmap lifetime.
                 let mut mm = unsafe { VenturiStore::open_mmap(&disk_dir) }.unwrap();

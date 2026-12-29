@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Standalone zero-third-party-dependency multi-core SIMD JSON engine (`std`).
+//! Standalone zero-third-party-dependency multi-core SIMD JSON engine (`#![no_std] + alloc` and `std`).
 //!
 //! Dispatches AVX-512 (F/BW/VL/VBMI2 + PCLMULQDQ), AVX2 + PCLMULQDQ, SSE4.2/SSSE3, ARM64 NEON,
 //! WebAssembly `simd128`, or 64-bit SWAR/scalar at runtime across Stage 1 ([`json_scan`], [`detect`]),
@@ -154,8 +154,9 @@ pub use error::{ErrorCategory, JsonError, JsonResult};
 #[cfg(any(feature = "graph", feature = "graph-simd"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "graph", feature = "graph-simd"))))]
 pub use graph::{
-    BiCsrGraph, CompactGraph, GeoMetric, GraphError, JsonGraph, Landmarks, PiecewiseLinearProfile,
-    TurnRule, TurnTable,
+    BiCsrGraph, CompactGraph, DiodicityResult, FpsResult, GeoMetric, GraphError, JsonGraph,
+    Landmarks, PiecewiseLinearProfile, TeslaValveConfig, TeslaValveStats, TurnRule, TurnTable,
+    VenturiCutArc, VenturiFluxStats, VenturiJoinStats, VenturiStation, VenturiThroatResult,
 };
 pub use index_parser::ParserScratch;
 #[cfg(feature = "dom")]
@@ -177,8 +178,9 @@ pub use jsonc::{
 #[cfg_attr(docsrs, doc(cfg(feature = "dom")))]
 pub use jsonc::{merge_patch_arena, parse_auto, parse_auto_bytes, parse_jsonc};
 pub use minify::{
-    minify, minify_bytes_checked, minify_bytes_checked_into, minify_bytes_into, minify_in_place,
-    minify_into, minify_par,
+    minify, minify_bytes_checked, minify_bytes_checked_in_place, minify_bytes_checked_into,
+    minify_bytes_into, minify_in_place, minify_into, minify_par, minify_par_bytes_checked,
+    minify_par_bytes_checked_into, minify_par_into,
 };
 pub use ondemand::{
     KeyChoker, LazyOndemand, LazyValue, Ondemand, for_each_ndjson_lazy_batch,
@@ -260,5 +262,12 @@ pub fn parse_decimal(s: &str) -> Result<f64, ()> {
 impl ParseFloat for f64 {
     fn parse(s: &str) -> Result<Self, ()> {
         parse_decimal(s)
+    }
+}
+impl ParseFloat for f32 {
+    fn parse(s: &str) -> Result<Self, ()> {
+        let v = parse_decimal(s)?;
+        let f = v as f32;
+        if f.is_finite() { Ok(f) } else { Err(()) }
     }
 }

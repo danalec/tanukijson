@@ -98,8 +98,16 @@ macro_rules! scan_step_pair128 {
                 (q0, s0, q1, s1)
             }
         } else {
-            let tg0 = q0 & !esc_parity_step(b0, &mut $pe);
-            let tg1 = q1 & !esc_parity_step(b1, &mut $pe);
+            let tg0 = if (b0 | $pe) == 0 {
+                q0
+            } else {
+                q0 & !esc_parity_step(b0, &mut $pe)
+            };
+            let tg1 = if (b1 | $pe) == 0 {
+                q1
+            } else {
+                q1 & !esc_parity_step(b1, &mut $pe)
+            };
             let (x0, x1) = ($px(tg0), $px(tg1));
             let s0 = x0 ^ $pis;
             let s1 = x1 ^ ((s0 as i64) >> 63) as u64;
@@ -851,6 +859,9 @@ mod xneon {
         let mut pis = 0u64.wrapping_sub(u64::from(carry.in_string));
         let mut pe = u64::from(carry.run && carry.parity);
         let (mut at, end128, mut na_vec) = (0usize, len & !127, unsafe { vdupq_n_u8(0) });
+        let mut utf8_ck = unsafe { crate::utf8::neon::NeonUtf8Checker::new() };
+        let mut has_na_ck = false;
+        let check_utf8 = S::NEEDS_NON_ASCII && emit_sentinels;
         let emit = |s: &mut S, a: usize, raw: RawBlock, tg: u64, in_s: u64, ps: &mut u64| {
             if S::IS_STRUCTURAL {
                 simd_emit_structural(s, a, raw, tg, in_s, !0);
@@ -859,12 +870,20 @@ mod xneon {
             }
         };
         while at < end128 {
+            if check_utf8 {
+                if unsafe { utf8_ck.feed_quad_ptr(bytes.as_ptr().add(at)) } {
+                    has_na_ck = true;
+                }
+                if unsafe { utf8_ck.feed_quad_ptr(bytes.as_ptr().add(at + 64)) } {
+                    has_na_ck = true;
+                }
+            }
             let r0 = unsafe {
                 cls64(
                     bytes.as_ptr().add(at),
                     S::NEEDS_BRACES,
                     &mut na_vec,
-                    S::NEEDS_NON_ASCII,
+                    S::NEEDS_NON_ASCII && !check_utf8,
                 )
             };
             let r1 = unsafe {
@@ -872,7 +891,7 @@ mod xneon {
                     bytes.as_ptr().add(at + 64),
                     S::NEEDS_BRACES,
                     &mut na_vec,
-                    S::NEEDS_NON_ASCII,
+                    S::NEEDS_NON_ASCII && !check_utf8,
                 )
             };
             let (t0, in0, t1, in1) = scan_step_pair128!(r0, r1, pe, pis, px);
@@ -881,12 +900,15 @@ mod xneon {
             at += 128;
         }
         if at + 64 <= len {
+            if check_utf8 && unsafe { utf8_ck.feed_quad_ptr(bytes.as_ptr().add(at)) } {
+                has_na_ck = true;
+            }
             let raw = unsafe {
                 cls64(
                     bytes.as_ptr().add(at),
                     S::NEEDS_BRACES,
                     &mut na_vec,
-                    S::NEEDS_NON_ASCII,
+                    S::NEEDS_NON_ASCII && !check_utf8,
                 )
             };
             let (tg, in_s) = scan_step_64!(raw, pe, pis, px);
@@ -903,12 +925,15 @@ mod xneon {
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr().add(at), buf.as_mut_ptr(), rem)
             };
+            if check_utf8 && unsafe { utf8_ck.feed_quad_ptr(buf.as_ptr()) } {
+                has_na_ck = true;
+            }
             let raw = unsafe {
                 cls64(
                     buf.as_ptr(),
                     S::NEEDS_BRACES,
                     &mut na_vec,
-                    S::NEEDS_NON_ASCII,
+                    S::NEEDS_NON_ASCII && !check_utf8,
                 )
             };
             compute_and_emit(
@@ -923,10 +948,12 @@ mod xneon {
             );
         }
         if S::NEEDS_NON_ASCII {
-            let has_na = unsafe { vmaxvq_u8(na_vec) } >= 0x80;
-            sink.note_non_ascii(has_na);
-            if emit_sentinels {
-                sink.note_utf8_validated(!has_na || crate::utf8::validate_utf8(bytes));
+            if check_utf8 {
+                sink.note_non_ascii(has_na_ck);
+                sink.note_utf8_validated(unsafe { utf8_ck.finish_ok() });
+            } else {
+                let has_na = unsafe { vmaxvq_u8(na_vec) } >= 0x80;
+                sink.note_non_ascii(has_na);
             }
         }
         sink.finish_with_sentinels(len, carry_out.in_string, emit_sentinels);
@@ -1008,7 +1035,13 @@ mod xwasm {
         )
     }
     #[inline(always)]
-    unsafe fn cls64(b: *const u8, br: bool, na: bool) -> RawBlock {
+    unsafe fn cls64_utf8(
+        b: *const u8,
+        br: bool,
+        na: bool,
+        check_utf8: bool,
+        utf8_ck: &mut crate::utf8::wasm::WasmUtf8Checker,
+    ) -> RawBlock {
         unsafe {
             let (q0, q1, q2, q3) = (
                 cls16(b, br, na),
@@ -1016,10 +1049,16 @@ mod xwasm {
                 cls16(b.add(32), br, na),
                 cls16(b.add(48), br, na),
             );
-            fold4_block(
-                [q0.0, q1.0, q2.0, q3.0],
-                na && u8x16_bitmask(v128_or(v128_or(q0.1, q1.1), v128_or(q2.1, q3.1))) != 0,
-            )
+            let has_na = if na {
+                if check_utf8 {
+                    utf8_ck.feed_quad(q0.1, q1.1, q2.1, q3.1)
+                } else {
+                    u8x16_bitmask(v128_or(v128_or(q0.1, q1.1), v128_or(q2.1, q3.1))) != 0
+                }
+            } else {
+                false
+            };
+            fold4_block([q0.0, q1.0, q2.0, q3.0], has_na)
         }
     }
     def_pub_scan!(safe scan_wasm, wasm_scan_sink_seeded);
@@ -1027,18 +1066,71 @@ mod xwasm {
         bytes: &[u8],
         mut sink: S,
         carry: Carry,
-        psc: u64,
+        mut psc: u64,
         emit_sentinels: bool,
     ) {
-        scan_loop_64!(
-            bytes,
-            sink,
-            carry,
-            psc,
-            emit_sentinels,
-            |p| unsafe { cls64(p, S::NEEDS_BRACES, S::NEEDS_NON_ASCII) },
-            prefix_xor
-        );
+        let check_utf8 = S::NEEDS_NON_ASCII && emit_sentinels;
+        let mut utf8_ck = unsafe { crate::utf8::wasm::WasmUtf8Checker::new() };
+        let (mut carry, mut at) = (carry, 0usize);
+        let mut tok_em = ScalarTokEmitter;
+        let mut has_na = false;
+        while at + 64 <= bytes.len() {
+            let p = unsafe { bytes.as_ptr().add(at) };
+            let raw = unsafe {
+                cls64_utf8(
+                    p,
+                    S::NEEDS_BRACES,
+                    S::NEEDS_NON_ASCII,
+                    check_utf8,
+                    &mut utf8_ck,
+                )
+            };
+            has_na |= raw.1;
+            compute_and_emit(
+                &mut sink,
+                at,
+                raw,
+                !0u64,
+                &mut carry,
+                &mut psc,
+                prefix_xor,
+                &mut tok_em,
+            );
+            at += 64;
+        }
+        if at < bytes.len() {
+            let (mut pad, rem) = ([b' '; 64], bytes.len() - at);
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(at), pad.as_mut_ptr(), rem);
+            }
+            let raw = unsafe {
+                cls64_utf8(
+                    pad.as_ptr(),
+                    S::NEEDS_BRACES,
+                    S::NEEDS_NON_ASCII,
+                    check_utf8,
+                    &mut utf8_ck,
+                )
+            };
+            has_na |= raw.1;
+            compute_and_emit(
+                &mut sink,
+                at,
+                raw,
+                (1u64 << rem) - 1,
+                &mut carry,
+                &mut psc,
+                prefix_xor,
+                &mut tok_em,
+            );
+        }
+        if S::NEEDS_NON_ASCII {
+            sink.note_non_ascii(has_na);
+            if check_utf8 {
+                sink.note_utf8_validated(utf8_ck.finish_ok());
+            }
+        }
+        sink.finish_with_sentinels(bytes.len(), carry.in_string, emit_sentinels);
     }
 }
 #[cfg(all(

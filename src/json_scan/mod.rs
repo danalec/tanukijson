@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Structural JSON scanner: stage 1 of a two-stage parser (`std`).
+//! Structural JSON scanner: stage 1 of a two-stage parser (`#![no_std] + alloc` and `std`).
 //!
 //! Classifies 64-byte blocks with runtime-dispatched AVX-512 (VPCLMULQDQ/VBMI/VBMI2/BW),
 //! AVX2 (+VPCLMULQDQ/BMI2), SSE4.2/SSSE3, ARM64 `NEON`+`AES`, WebAssembly `simd128`,
@@ -151,6 +151,29 @@ pub(crate) fn esc_parity_step(bs: u64, prev_escaped: &mut u64) -> u64 {
     let term = ((pot << 1) | ODD_BITS).wrapping_sub(pot) ^ ODD_BITS;
     *prev_escaped = (term & bs) >> 63;
     term ^ (bs | first)
+}
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn esc_parity_free(bs: u64) -> (u64, u64, u64) {
+    let term0 = ((bs << 1) | ODD_BITS).wrapping_sub(bs) ^ ODD_BITS;
+    let esc_if_0 = term0 ^ bs;
+    let carry_if_0 = (term0 & bs) >> 63;
+    let flip = bs ^ bs.wrapping_add(1);
+    (esc_if_0, carry_if_0, flip)
+}
+/// Compute escaped-byte masks across an adjacent 128-byte pair `(b0, b1)` with a 2-cycle
+/// loop-carried recurrence (precomputing carry-free escape masks independently of `prev_escaped`).
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn esc_parity_pair(b0: u64, b1: u64, prev_escaped: &mut u64) -> (u64, u64) {
+    let (e0, c0, f0) = esc_parity_free(b0);
+    let (e1, c1, f1) = esc_parity_free(b1);
+    let pe0 = *prev_escaped;
+    let esc0 = e0 ^ (0u64.wrapping_sub(pe0) & f0);
+    let pe1 = c0 ^ (pe0 & u64::from(b0 == u64::MAX));
+    let esc1 = e1 ^ (0u64.wrapping_sub(pe1) & f1);
+    *prev_escaped = c1 ^ (pe1 & u64::from(b1 == u64::MAX));
+    (esc0, esc1)
 }
 #[inline(always)]
 pub(crate) fn compact_string_masks<F: Fn(u64) -> u64>(

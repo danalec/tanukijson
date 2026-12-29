@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Flat [`Tape`] (borrowed zero-copy, 8-byte words) and [`FlatArena`] (owned SOA DOM) parsers (`std`).
+//! Flat [`Tape`] (borrowed zero-copy, 8-byte words) and [`FlatArena`] (owned SOA DOM) parsers (`#![no_std] + alloc` and `std`).
 //!
 //! ```rust
 //! use tanukijson::{parse_tape, parse_tape_into, JsonParseError, ParserScratch, Tape};
@@ -734,6 +734,20 @@ impl<'t, 'a> TapeValue<'t, 'a> {
         }
     }
 }
+impl fmt::Display for TapeValue<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_json_string())
+    }
+}
+impl fmt::Display for Tape<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.words.is_empty() {
+            Ok(())
+        } else {
+            f.write_str(&self.root().to_json_string())
+        }
+    }
+}
 pub struct TapeArrayIter<'t, 'a> {
     tape: &'t Tape<'a>,
     cur: usize,
@@ -950,6 +964,7 @@ pub(crate) fn for_each_ndjson_window_bytes<'a>(
 ) -> Result<(), JsonParseError> {
     let mut off = 0usize;
     while off < bytes.len() {
+        let win_start = off;
         let approx_end = (off + window_bytes).min(bytes.len());
         let win_end = if approx_end < bytes.len() {
             crate::byte_scan::memchr_newline(&bytes[approx_end..])
@@ -957,10 +972,18 @@ pub(crate) fn for_each_ndjson_window_bytes<'a>(
         } else {
             bytes.len()
         };
-        let window = &bytes[off..win_end];
+        let window = &bytes[win_start..win_end];
         off = win_end;
-        if !f(window)? {
-            return Ok(());
+        match f(window) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                return Err(if win_start > 0 {
+                    crate::index_parser::adjust_window_parse_error(e, &bytes[..win_start])
+                } else {
+                    e
+                });
+            }
         }
     }
     Ok(())
@@ -976,13 +999,19 @@ fn run_ndjson_tape_window<'a, const CHECK_UTF8: bool, F: FnMut(&Tape<'a>)>(
     let window = if CHECK_UTF8 {
         json_scan::scan_tokens_only_bytes_into(win_bytes, &mut scratch.index);
         if scratch.index.end_in_string {
-            return Err(error_at_static(win_bytes, 0, "Unterminated string"));
+            return Err(crate::index_parser::unterminated_string_error(
+                win_bytes,
+                &scratch.index,
+            ));
         }
         scratch.index.ensure_utf8_valid(win_bytes)?
     } else {
         json_scan::scan_tokens_only_into(win_bytes, &mut scratch.index);
         if scratch.index.end_in_string {
-            return Err(error_at_static(win_bytes, 0, "Unterminated string"));
+            return Err(crate::index_parser::unterminated_string_error(
+                win_bytes,
+                &scratch.index,
+            ));
         }
         // SAFETY: caller passed pre-validated `&str` split at ASCII newlines.
         unsafe { core::str::from_utf8_unchecked(win_bytes) }
@@ -1636,6 +1665,13 @@ impl FlatArena {
         find_u32_pos(ks, key_idx).map(|p| vs[p])
     }
     #[inline]
+    fn object_get_ref(&self, obj_idx: u32, key: &str) -> Option<&FlatValue> {
+        let hash = hash_bytes_seeded(key.as_bytes(), process_seeds());
+        let key_idx = self.lookup_key_hash(hash, key.as_bytes())? as u32;
+        let (ks, vs) = self.object_entries(obj_idx);
+        find_u32_pos(ks, key_idx).map(|p| &vs[p])
+    }
+    #[inline]
     pub fn to_json_into(&self, out: &mut Vec<u8>) {
         out.clear();
         crate::serialize::serialize_flat_into(self.root, self, out);
@@ -1703,6 +1739,41 @@ impl FlatArena {
             .zip(&self.entry_vals[s..e])
             .map(|(&k, &v)| (self.get_string(k), v))
     }
+}
+const NULL_FLAT_VALUE: FlatValue = FlatValue::Null;
+impl core::str::FromStr for FlatArena {
+    type Err = JsonParseError;
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_flat(s)
+    }
+}
+impl core::ops::Index<&str> for FlatArena {
+    type Output = FlatValue;
+    #[inline]
+    fn index(&self, key: &str) -> &Self::Output {
+        match self.root {
+            FlatValue::Object(obj_idx) => self
+                .object_get_ref(obj_idx, key)
+                .unwrap_or(&NULL_FLAT_VALUE),
+            _ => &NULL_FLAT_VALUE,
+        }
+    }
+}
+impl core::ops::Index<usize> for FlatArena {
+    type Output = FlatValue;
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        match self.root {
+            FlatValue::Array(arr_idx) => self
+                .get_array(arr_idx)
+                .get(index)
+                .unwrap_or(&NULL_FLAT_VALUE),
+            _ => &NULL_FLAT_VALUE,
+        }
+    }
+}
+impl FlatArena {
     #[cold]
     #[inline(never)]
     fn dedup_object_in_place(&mut self, start: usize, count: usize) -> usize {
@@ -2453,5 +2524,45 @@ mod tests {
     fn empty_tape_root_panics_safely() {
         let t = Tape::new();
         let _ = t.root();
+    }
+    #[test]
+    fn ergonomic_traits_and_exact_ndjson_window_and_unterminated_diagnostics() {
+        let fa: FlatArena = r#"{"user":"ada","scores":[10,20]}"#.parse().unwrap();
+        assert_eq!(fa.to_string(), r#"{"user":"ada","scores":[10,20]}"#);
+        assert!(matches!(fa["user"], FlatValue::String(_)));
+        assert_eq!(fa["missing"], FlatValue::Null);
+        let fa_arr: FlatArena = "[100,200]".parse().unwrap();
+        assert_eq!(fa_arr[1], FlatValue::I64(200));
+        assert_eq!(fa_arr[9], FlatValue::Null);
+
+        let tp = parse_tape(r#"{"k":42}"#).unwrap();
+        assert_eq!(tp.to_string(), r#"{"k":42}"#);
+        assert_eq!(tp.root().to_string(), r#"{"k":42}"#);
+
+        #[cfg(feature = "dom")]
+        {
+            let ar: crate::value::Arena = r#"{"a":7}"#.parse().unwrap();
+            assert_eq!(ar.to_string(), r#"{"a":7}"#);
+            assert_eq!(ar["a"], crate::value::Value::I64(7));
+            assert_eq!(ar["missing"], crate::value::Value::Null);
+        }
+
+        // Unterminated string reports the opening quote's actual line and column (not 1:1).
+        let unterm = "{\n  \"ok\": 1,\n  \"broken\": \"unclosed\n}";
+        let uerr = parse_tape(unterm).unwrap_err();
+        assert_eq!(uerr.line, 3);
+        assert_eq!(uerr.col, 13);
+
+        // Multi-window NDJSON (> 70 KiB) reports global file line number on error in window 2+.
+        let mut nd = String::new();
+        for i in 0..1_500usize {
+            nd.push_str(&format!(
+                "{{\"id\":{i},\"pad\":\"0123456789abcdef0123456789abcdef\"}}\n"
+            ));
+        }
+        nd.push_str("{\"id\":bad_token}\n");
+        let (mut sc, mut t) = (ParserScratch::new(), Tape::new());
+        let werr = for_each_ndjson_tape_batch(&nd, &mut sc, &mut t, |_| {}).unwrap_err();
+        assert_eq!(werr.line, 1_501);
     }
 }

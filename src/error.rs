@@ -106,6 +106,46 @@ impl From<super::parser::JsonParseError> for JsonError {
         Self::syntax(e.message, e.line, e.col)
     }
 }
+impl From<super::codec::CodecError> for JsonError {
+    fn from(e: super::codec::CodecError) -> Self {
+        let mut out = Self {
+            category: ErrorCategory::Deserialize,
+            message: Self::boxed_str(e.message()),
+            line: e.line(),
+            column: e.col(),
+            byte_offset: e.byte_offset(),
+            expected: None,
+            actual: None,
+            path: None,
+        };
+        if let Some(p) = e.path() {
+            out = out.with_path(p);
+        }
+        out
+    }
+}
+impl From<super::writer::NonFiniteFloatError> for JsonError {
+    fn from(e: super::writer::NonFiniteFloatError) -> Self {
+        Self::serialize(alloc::string::ToString::to_string(&e))
+    }
+}
+#[cfg(feature = "query")]
+#[cfg_attr(docsrs, doc(cfg(feature = "query")))]
+impl From<super::query::QueryError> for JsonError {
+    fn from(e: super::query::QueryError) -> Self {
+        match e {
+            super::query::QueryError::ParseError(pe) => Self::from(pe),
+            other => Self::data(alloc::string::ToString::to_string(&other)),
+        }
+    }
+}
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+impl From<std::io::Error> for JsonError {
+    fn from(e: std::io::Error) -> Self {
+        Self::new(ErrorCategory::Io, alloc::string::ToString::to_string(&e))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +179,12 @@ mod tests {
             p.path.as_deref() == Some("/data/items[0]/price")
                 && p.to_string().contains("in path '/data/items[0]/price'")
         );
+        let ce = crate::codec::from_str::<u64>("{\n  \"x\": true\n}").unwrap_err();
+        let je = JsonError::from(ce);
+        assert!(je.category == ErrorCategory::Deserialize && je.line == 1);
+        let nf = JsonError::from(crate::writer::NonFiniteFloatError);
+        assert_eq!(nf.category, ErrorCategory::Serialize);
+        assert_eq!(<f32 as crate::ParseFloat>::parse("3.5"), Ok(3.5f32));
+        assert!(<f32 as crate::ParseFloat>::parse("1e300").is_err());
     }
 }

@@ -116,6 +116,25 @@ impl JsonSig512 {
     pub fn contains_any_query(&self, queries: &[JsonSig512]) -> bool {
         queries.is_empty() || self.is_zero() || queries.iter().any(|q| self.contains_query(q))
     }
+    /// Exact count (`0..=512`) of signature bits set in `q` that are missing from `self`.
+    /// Returns `0` when `self.is_zero()` (short/unindexed docs preserve zero false negatives).
+    #[inline]
+    pub fn missing_query_bits(&self, q: &JsonSig512) -> u32 {
+        if self.w == [0; 8] {
+            0
+        } else {
+            crate::bpath_prim::sig512_missing_bits_words(&self.w, &q.w)
+        }
+    }
+    /// Error-tolerant / fuzzy signature containment (`missing_query_bits(q) <= max_missing_bits`).
+    #[inline]
+    pub fn contains_query_fuzzy(&self, q: &JsonSig512, max_missing_bits: u32) -> bool {
+        if max_missing_bits == 0 {
+            self.contains_query(q)
+        } else {
+            self.missing_query_bits(q) <= max_missing_bits
+        }
+    }
     #[inline]
     pub fn merge_or(&mut self, other: &Self) {
         for (a, &b) in self.w.iter_mut().zip(&other.w) {
@@ -367,6 +386,129 @@ pub(crate) fn prune_by_ngram_conj<'a, F: Fn(u32) -> &'a [u64; 8]>(
         merged.merge_or(q);
     }
     prune_active_sigs(active, core::slice::from_ref(&merged), sig_at)
+}
+
+/// Filter `active` indices keeping docs/blocks that match **at least `min_matched`** out of
+/// `queries.len()` 512-bit query signatures, evaluating 64 candidate docs simultaneously via
+/// `bpath-rs v0.5.0`'s vertical 4-to-3 Carry-Save Adder (`csa64_horizon_sieve`).
+pub(crate) fn prune_by_ngram_quorum<'a, F: Fn(u32) -> &'a [u64; 8]>(
+    mut active: Vec<u32>,
+    queries: &[JsonSig512],
+    min_matched: usize,
+    sig_at: F,
+) -> (Vec<u32>, usize) {
+    if min_matched == 0 || queries.is_empty() {
+        return (active, 0);
+    }
+    let m = queries.len();
+    if min_matched > m {
+        let pruned = active.len();
+        active.clear();
+        return (active, pruned);
+    }
+    if min_matched == 1 {
+        return prune_active_sigs(active, queries, sig_at);
+    }
+    if min_matched == m {
+        return prune_by_ngram_conj(active, queries, sig_at);
+    }
+
+    let max_misses = (m - min_matched) as u32;
+    let orig_len = active.len();
+    let mut miss_masks = std::vec![0u64; m];
+    let mut write_pos = 0usize;
+    let mut read_pos = 0usize;
+
+    while read_pos < orig_len {
+        let blk_len = (orig_len - read_pos).min(64);
+        let lane_mask = if blk_len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << blk_len) - 1
+        };
+        let mut blk_ids = [0u32; 64];
+        blk_ids[..blk_len].copy_from_slice(&active[read_pos..read_pos + blk_len]);
+
+        let mut zero_docs = 0u64;
+        for (lane, &doc_id) in blk_ids[..blk_len].iter().enumerate() {
+            if *sig_at(doc_id) == [0; 8] {
+                zero_docs |= 1u64 << lane;
+            }
+        }
+        let non_zero_lanes = lane_mask & !zero_docs;
+        let mut surv = zero_docs;
+        if non_zero_lanes != 0 {
+            for (qi, q) in queries.iter().enumerate() {
+                let mut miss = 0u64;
+                let mut rem = non_zero_lanes;
+                while rem != 0 {
+                    let lane = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let doc_sig = JsonSig512::from_words(*sig_at(blk_ids[lane]));
+                    if !doc_sig.contains_query(q) {
+                        miss |= 1u64 << lane;
+                    }
+                }
+                miss_masks[qi] = miss;
+            }
+            surv |= crate::bpath_prim::csa64_horizon_sieve(&miss_masks, max_misses, non_zero_lanes);
+        }
+        while surv != 0 {
+            let lane = surv.trailing_zeros() as usize;
+            surv &= surv - 1;
+            active[write_pos] = blk_ids[lane];
+            write_pos += 1;
+        }
+        read_pos += blk_len;
+    }
+    active.truncate(write_pos);
+    (active, orig_len - write_pos)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn prune_fuzzy_avx512<'a, F: Fn(u32) -> &'a [u64; 8]>(
+    active: Vec<u32>,
+    query: &JsonSig512,
+    max_missing_bits: u32,
+    sig_at: F,
+) -> (Vec<u32>, usize) {
+    use crate::x86_arch::*;
+    let q0 = unsafe { _mm512_loadu_si512(query.w.as_ptr().cast::<__m512i>()) };
+    let cap = u64::from(max_missing_bits);
+    filter_active(active, &sig_at, |doc| unsafe {
+        let dv = _mm512_loadu_si512(doc.as_ptr().cast::<__m512i>());
+        if _mm512_test_epi64_mask(dv, dv) == 0 {
+            return true;
+        }
+        let miss = _mm512_reduce_add_epi64(_mm512_popcnt_epi64(_mm512_andnot_si512(dv, q0))) as u64;
+        miss <= cap
+    })
+}
+
+/// Filter `active` indices keeping docs/blocks missing **at most `max_missing_bits`** out of
+/// `query`'s set 512-bit trigram positions (`0` = exact `contains_query`).
+#[inline]
+pub(crate) fn prune_by_ngram_fuzzy<'a, F: Fn(u32) -> &'a [u64; 8]>(
+    active: Vec<u32>,
+    query: &JsonSig512,
+    max_missing_bits: u32,
+    sig_at: F,
+) -> (Vec<u32>, usize) {
+    if query.is_zero() {
+        return (active, 0);
+    }
+    if max_missing_bits == 0 {
+        return prune_active_sigs(active, core::slice::from_ref(query), sig_at);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if detect::avx512f() && detect::avx512vpopcntdq() {
+        return unsafe { prune_fuzzy_avx512(active, query, max_missing_bits, sig_at) };
+    }
+    let qw = query.w;
+    filter_active(active, &sig_at, |doc| {
+        *doc == [0; 8] || crate::bpath_prim::sig512_missing_bits_words(doc, &qw) <= max_missing_bits
+    })
 }
 /// Fused 512-bit signature and `(pure_ascii, no_escapes)` pass over raw JSON bytes.
 #[inline]

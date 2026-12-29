@@ -17,7 +17,7 @@ use super::stripe::{
 use crate::byte_scan::{is_safe_archive_filename, trim_ndjson_line};
 use crate::index_parser::ParserScratch;
 use crate::mmap::{BoundedFilePool, read_exact_at, read_extents_coalesced};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::mmap::{MmapAdvice, MmapBuf};
 use crate::tesla::mask::JsonMask;
 use crate::tesla::ngram::JsonSig512;
@@ -250,7 +250,7 @@ enum StripeData {
     DiskFile {
         filename: String,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Mmap(Arc<MmapBuf>),
 }
 
@@ -262,7 +262,7 @@ enum BackendMode {
         pool: Arc<BoundedFilePool>,
         raw_path: Option<PathBuf>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Mmap,
 }
 
@@ -352,12 +352,12 @@ impl VenturiStore {
             let required = !s.columns.is_empty() || s.residual.is_some();
             if full.is_file() {
                 if use_mmap {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     // SAFETY: Caller of `open_mmap` guarantees backing files are immutable while mapped.
                     stripes.push(StripeData::Mmap(Arc::new(unsafe {
                         MmapBuf::open(&full, MmapAdvice::Random)?
                     })));
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     stripes.push(StripeData::DiskFile {
                         filename: s.filename.clone(),
                     });
@@ -372,7 +372,7 @@ impl VenturiStore {
                 stripes.push(StripeData::Empty);
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mode = if use_mmap {
             BackendMode::Mmap
         } else {
@@ -382,7 +382,7 @@ impl VenturiStore {
                 raw_path: None,
             }
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let mode = {
             let _ = use_mmap;
             BackendMode::DiskFile {
@@ -406,7 +406,7 @@ impl VenturiStore {
     ///
     /// # Safety
     /// Underlying `.tvs` files in `dir` must not be modified or truncated externally while mapped.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub unsafe fn open_mmap(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_dir(dir.as_ref(), true)
     }
@@ -617,7 +617,7 @@ impl VenturiStore {
             .ok_or_else(|| StoreError::MissingStripe(entry.filename.clone()))?
         {
             StripeData::InMemory(v) => Ok(Cow::Borrowed(v.as_slice())),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             StripeData::Mmap(m) => Ok(Cow::Borrowed(&**m)),
             StripeData::DiskFile { filename } => match &self.backend.mode {
                 BackendMode::DiskFile { dir, .. } => Ok(Cow::Owned(fs::read(dir.join(filename))?)),
@@ -630,14 +630,14 @@ impl VenturiStore {
     fn stripe_slice(&self, stripe_idx: usize) -> Option<&[u8]> {
         match self.backend.stripes.get(stripe_idx)? {
             StripeData::InMemory(v) => Some(v.as_slice()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             StripeData::Mmap(m) => Some(&**m),
             _ => None,
         }
     }
 
     fn ensure_writable(&self) -> Result<(), StoreError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if matches!(self.backend.mode, BackendMode::Mmap) {
             return Err(err_in("cannot mutate a read-only mmap VenturiStore"));
         }
@@ -1202,6 +1202,45 @@ impl Predicate {
 #[inline(always)]
 fn fold_sparse_op(op: QueryOp<'_>, kind: ColKind, raw: u64, acc: &mut QueryAcc) {
     match (op, kind) {
+        (
+            QueryOp::TopK {
+                kind: tk,
+                k,
+                descending,
+                init_floor,
+                ..
+            },
+            col_k,
+        ) => {
+            acc.seed_top_k_floor(init_floor);
+            let ord_opt = match (tk, col_k) {
+                (ColKind::U64, ColKind::U64) => Some(raw),
+                (ColKind::U64, ColKind::I64) => u64::try_from(raw as i64).ok(),
+                (ColKind::I64, ColKind::I64) => Some(crate::bpath_prim::i64_to_ord64(raw as i64)),
+                (ColKind::I64, ColKind::U64) => {
+                    i64::try_from(raw).ok().map(crate::bpath_prim::i64_to_ord64)
+                }
+                (ColKind::F64, ColKind::F64) => {
+                    let f = f64::from_bits(raw);
+                    (!f.is_nan()).then(|| crate::bpath_prim::f64_to_ord64(f))
+                }
+                (ColKind::F64, ColKind::I64) => {
+                    Some(crate::bpath_prim::f64_to_ord64((raw as i64) as f64))
+                }
+                (ColKind::F64, ColKind::U64) => Some(crate::bpath_prim::f64_to_ord64(raw as f64)),
+                _ => None,
+            };
+            if let Some(o) = ord_opt {
+                let key = if descending { o } else { !o };
+                acc.top_k_heap.push_top_k_with_floor(
+                    k,
+                    &mut acc.top_k_has_floor,
+                    &mut acc.top_k_floor,
+                    key,
+                    (),
+                );
+            }
+        }
         (QueryOp::CollectU64(_), ColKind::U64) => crate::bpath_prim::fast_push(&mut acc.u64s, raw),
         (QueryOp::CollectU64(_), ColKind::I64) => {
             if let Ok(v) = u64::try_from(raw as i64) {
@@ -1314,6 +1353,13 @@ enum QueryOp<'t> {
     CollectI64(&'t str),
     CollectF64(&'t str),
     CollectStr(&'t str),
+    TopK {
+        ptr: &'t str,
+        kind: ColKind,
+        k: usize,
+        descending: bool,
+        init_floor: Option<u64>,
+    },
     SumI64(&'t str),
     SumU64(&'t str),
     SumF64(&'t str),
@@ -1340,6 +1386,7 @@ impl<'t> QueryOp<'t> {
             Self::CollectF64(p) | Self::SumF64(p) | Self::MinMaxF64(p) => {
                 out.push((p, ColKind::F64));
             }
+            Self::TopK { ptr, kind, .. } => out.push((ptr, kind)),
             Self::CollectStr(p) => out.push((p, ColKind::RawStr)),
             Self::GroupCount(p) => out.push((p, ColKind::DictStr)),
             Self::GroupSumI64(g, v) => {
@@ -1357,6 +1404,9 @@ struct QueryAcc {
     i64s: Vec<i64>,
     f64s: Vec<f64>,
     strs: Vec<String>,
+    top_k_heap: crate::bpath_prim::Heap4<()>,
+    top_k_has_floor: bool,
+    top_k_floor: u64,
     sum_i64: i64,
     sum_u64: u64,
     sum_f64: f64,
@@ -1376,6 +1426,16 @@ fn merge_mm<T: PartialOrd + Copy>(dst: &mut Option<(T, T)>, src: Option<(T, T)>)
 }
 
 impl QueryAcc {
+    #[inline(always)]
+    fn seed_top_k_floor(&mut self, init_floor: Option<u64>) {
+        if let Some(fl) = init_floor
+            && (!self.top_k_has_floor || fl > self.top_k_floor)
+        {
+            self.top_k_floor = fl;
+            self.top_k_has_floor = true;
+        }
+    }
+
     fn fold_batch(
         &mut self,
         batch: &ColumnBatch,
@@ -1389,6 +1449,25 @@ impl QueryAcc {
             QueryOp::CollectI64(_) => batch.collect_i64(cols[0], sel, &mut self.i64s),
             QueryOp::CollectF64(_) => batch.collect_f64(cols[0], sel, &mut self.f64s),
             QueryOp::CollectStr(_) => batch.collect_str(cols[0], sel, &mut self.strs),
+            QueryOp::TopK {
+                kind,
+                k,
+                descending,
+                init_floor,
+                ..
+            } => {
+                self.seed_top_k_floor(init_floor);
+                batch.fold_top_k_ord(
+                    cols[0],
+                    sel,
+                    kind,
+                    k,
+                    descending,
+                    &mut self.top_k_has_floor,
+                    &mut self.top_k_floor,
+                    &mut self.top_k_heap,
+                );
+            }
             QueryOp::SumI64(_) => {
                 self.sum_i64 = self.sum_i64.wrapping_add(batch.sum_i64(cols[0], sel))
             }
@@ -1908,27 +1987,32 @@ impl<'a> VenturiQuery<'a> {
             order.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         }
 
+        if !matches!(kind, ColKind::U64 | ColKind::I64 | ColKind::F64) {
+            return Ok((Vec::new(), stats));
+        }
         let mut heap = crate::bpath_prim::Heap4::<()>::with_capacity(k);
-        let op = match kind {
-            ColKind::U64 => QueryOp::CollectU64(pointer),
-            ColKind::I64 => QueryOp::CollectI64(pointer),
-            ColKind::F64 => QueryOp::CollectF64(pointer),
-            _ => return Ok((Vec::new(), stats)),
+        let (mut has_floor, mut floor) = (false, 0u64);
+        let target_specs = {
+            let mut sb = crate::bpath_prim::SmallBuf::<(&str, ColKind), 2>::new();
+            sb.push((pointer, kind));
+            sb
         };
-        let target_specs = op.target_specs();
         let mut total_matched = 0usize;
 
         for (stripe_idx, bound) in order {
-            if !self.ablate_zonemap
-                && heap.len() >= k
-                && bound < u64::MAX
-                && let Some((floor, ())) = heap.peek()
-                && bound <= floor
-            {
+            if !self.ablate_zonemap && has_floor && bound < u64::MAX && bound <= floor {
                 stats.pruned_stripes += 1;
                 continue;
             }
-            let ev = self.eval_one_stripe(stripe_idx, &stripes[stripe_idx], &target_specs, op)?;
+            let op = QueryOp::TopK {
+                ptr: pointer,
+                kind,
+                k,
+                descending,
+                init_floor: has_floor.then_some(floor),
+            };
+            let mut ev =
+                self.eval_one_stripe(stripe_idx, &stripes[stripe_idx], &target_specs, op)?;
             if ev.pruned {
                 stats.pruned_stripes += 1;
                 continue;
@@ -1936,27 +2020,8 @@ impl<'a> VenturiQuery<'a> {
             total_matched += ev.matched;
             stats.bytes_read += ev.bytes_read;
             stats.columns_read += ev.cols_read;
-            match kind {
-                ColKind::U64 => {
-                    for v in ev.acc.u64s {
-                        heap.push_top_k(k, if descending { v } else { !v }, ());
-                    }
-                }
-                ColKind::I64 => {
-                    for v in ev.acc.i64s {
-                        let o = crate::bpath_prim::i64_to_ord64(v);
-                        heap.push_top_k(k, if descending { o } else { !o }, ());
-                    }
-                }
-                ColKind::F64 => {
-                    for v in ev.acc.f64s {
-                        if !v.is_nan() {
-                            let o = crate::bpath_prim::f64_to_ord64(v);
-                            heap.push_top_k(k, if descending { o } else { !o }, ());
-                        }
-                    }
-                }
-                _ => {}
+            while let Some((key, ())) = ev.acc.top_k_heap.pop() {
+                heap.push_top_k_with_floor(k, &mut has_floor, &mut floor, key, ());
             }
         }
 
@@ -1996,28 +2061,16 @@ impl<'a> VenturiQuery<'a> {
                         }
                     }
                     total_matched += sel.count_ones();
-                    match kind {
-                        ColKind::U64 => {
-                            for v in b.top_k_u64(t_col, &sel, k, descending) {
-                                heap.push_top_k(k, if descending { v } else { !v }, ());
-                            }
-                        }
-                        ColKind::I64 => {
-                            for v in b.top_k_i64(t_col, &sel, k, descending) {
-                                let o = crate::bpath_prim::i64_to_ord64(v);
-                                heap.push_top_k(k, if descending { o } else { !o }, ());
-                            }
-                        }
-                        ColKind::F64 => {
-                            for v in b.top_k_f64(t_col, &sel, k, descending) {
-                                if !v.is_nan() {
-                                    let o = crate::bpath_prim::f64_to_ord64(v);
-                                    heap.push_top_k(k, if descending { o } else { !o }, ());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    b.fold_top_k_ord(
+                        t_col,
+                        &sel,
+                        kind,
+                        k,
+                        descending,
+                        &mut has_floor,
+                        &mut floor,
+                        &mut heap,
+                    );
                 },
             )
             .map_err(|e| err_data(e.message))?;

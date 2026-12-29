@@ -1832,7 +1832,7 @@ impl JsonMask {
         }
         self.scan_tail_scalar::<FIND_FIRST, FAST_COUNT>(buf, at, next_min_pos, on_hit)
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     #[inline(always)]
     fn confirm_single_or_mask<const FIND_FIRST: bool, const FAST_COUNT: bool>(
         b: &MaskBranch,

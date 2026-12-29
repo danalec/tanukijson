@@ -71,10 +71,12 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (all targets)
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-features --all-targets -- -D warnings
       - name: Clippy (feature matrix)
         run: |
-          for f in "" "std" "dom" "query" "dom,query" "tesla" "venturi" "graph" "dom,query,tesla,venturi"; do
+          for f in "" "std" "dom" "query" "dom,query" "tesla" "venturi" "graph" "graph-simd" "dom,query,tesla,venturi"; do
             cargo clippy --lib --no-default-features ${f:+--features "$f"} -- -D warnings || exit 1
           done
       - name: Clippy (x86_64-unknown-none & aarch64-unknown-none no_std + alloc)
@@ -86,7 +88,138 @@ jobs:
       - name: Clippy (wasm32 +simd128)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
-        run: cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
+        run: |
+          cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --all-features --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Run wasm32 +simd128 runtime smoke test (Node.js)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP:-/tmp}/tanukijson_wasm_smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR/src"
+          cat > "$SMOKE_DIR/Cargo.toml" <<EOF
+          [package]
+          name = "tanukijson_wasm_smoke"
+          version = "0.1.0"
+          edition = "2024"
+
+          [lib]
+          crate-type = ["cdylib"]
+
+          [dependencies]
+          tanukijson = { path = "${GITHUB_WORKSPACE}", default-features = false, features = ["dom", "query"] }
+          EOF
+          cat > "$SMOKE_DIR/src/lib.rs" <<'EOF'
+          use tanukijson::{
+              CompiledJsonPath, ParserScratch, Tape, codec, derive_json, is_jsonc_candidate,
+              minify_bytes_checked, parse_tape_bytes_into, strip_jsonc, validate_utf8,
+          };
+
+          derive_json! {
+              #[derive(Debug, PartialEq)]
+              struct WasmPacket {
+                  #[json(rename = "pkt_id")]
+                  id: u32,
+                  #[json(default)]
+                  tag: String,
+              }
+
+              #[derive(Debug, PartialEq)]
+              #[json(tag = "kind")]
+              enum WasmEvent {
+                  Ping,
+                  Data { n: i64 },
+              }
+          }
+
+          #[unsafe(no_mangle)]
+          pub extern "C" fn run_wasm_smoke() -> i32 {
+              let mut utf8_ok = String::new();
+              for i in 0..24 {
+                  utf8_ok.push_str(&format!("{{\"k{i}\":\"café € 𝄞 tanuki\"}}"));
+              }
+              if !validate_utf8(utf8_ok.as_bytes()) {
+                  return 1;
+              }
+              let mut bad = utf8_ok.clone().into_bytes();
+              bad[73] = 0xFF;
+              if validate_utf8(&bad) {
+                  return 2;
+              }
+
+              let raw_json = format!("{{ \"items\": [1, 2, 3], \"msg\": \"olá € 𝄞 {}\" }}", "x".repeat(200));
+              let min = match minify_bytes_checked(raw_json.as_bytes()) {
+                  Ok(s) => s,
+                  Err(_) => return 3,
+              };
+              if minify_bytes_checked(&bad).is_ok() {
+                  return 4;
+              }
+
+              let jsonc_doc = format!(
+                  "\u{feff}// leading comment\n{{\n  /* block */ \"a\": [1, 2, ],\n  \"pad\": \"{}\",\n}}\n",
+                  "z".repeat(180)
+              );
+              if !is_jsonc_candidate(jsonc_doc.as_bytes()) {
+                  return 5;
+              }
+              let stripped = match strip_jsonc(&jsonc_doc) {
+                  Ok(s) => s,
+                  Err(_) => return 6,
+              };
+              let mut scratch = ParserScratch::new();
+              let mut tape = Tape::new();
+              if parse_tape_bytes_into(stripped.as_bytes(), &mut scratch, &mut tape).is_err() {
+                  return 7;
+              }
+              if parse_tape_bytes_into(min.as_bytes(), &mut scratch, &mut tape).is_err() {
+                  return 8;
+              }
+              let path = match CompiledJsonPath::parse("$.items[1]") {
+                  Ok(p) => p,
+                  Err(_) => return 9,
+              };
+              let hits = tape.query_compiled(&path);
+              if hits.len() != 1 || hits[0].as_i64() != Some(2) {
+                  return 10;
+              }
+
+              let pkt: WasmPacket = match codec::from_slice(b"{\"pkt_id\":7}") {
+                  Ok(v) => v,
+                  Err(_) => return 11,
+              };
+              if pkt != (WasmPacket { id: 7, tag: String::new() }) {
+                  return 12;
+              }
+              let ev = WasmEvent::Data { n: 42 };
+              let enc = match codec::to_string(&ev) {
+                  Ok(s) => s,
+                  Err(_) => return 13,
+              };
+              if codec::from_str::<WasmEvent>(&enc).ok() != Some(ev) {
+                  return 14;
+              }
+              0
+          }
+          EOF
+          CARGO_TARGET_DIR="$SMOKE_DIR/target" cargo build --manifest-path "$SMOKE_DIR/Cargo.toml" --release --target wasm32-unknown-unknown
+          node -e '
+            const fs = require("fs");
+            const wasm = fs.readFileSync(process.argv[1]);
+            WebAssembly.instantiate(wasm).then(({ instance }) => {
+              const rc = instance.exports.run_wasm_smoke();
+              if (rc !== 0) {
+                console.error("wasm32+simd128 smoke failed with code", rc);
+                process.exit(1);
+              }
+              console.log("wasm32+simd128 runtime smoke passed (rc=0)");
+            }).catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          ' "$SMOKE_DIR/target/wasm32-unknown-unknown/release/tanukijson_wasm_smoke.wasm"
+          rm -rf "$SMOKE_DIR"
       - name: Clippy (i686-unknown-linux-gnu)
         run: cargo clippy --target i686-unknown-linux-gnu --all-targets -- -D warnings
       - name: Build docs (all features)
@@ -99,6 +232,52 @@ jobs:
         run: cargo doc --no-deps --no-default-features
       - name: Dry-run crates.io package
         run: cargo publish --dry-run --allow-dirty
+
+  msrv:
+    name: MSRV (Rust 1.89.0)
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.89.0"
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv-1.89.0
+      - name: Check minimal no_std + alloc core on MSRV
+        run: cargo check --no-default-features --lib
+      - name: Check all features & targets on MSRV
+        run: cargo check --all-features --all-targets
+
+  miri:
+    name: Miri (Unsafe & SIMD Fallback Invariants)
+    if: github.event_name != 'pull_request' || github.event.pull_request.user.login == 'dependabot[bot]' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: nightly
+          components: miri
+      - name: Run targeted Miri suite
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          cargo +nightly miri test --no-default-features --features dom,query --lib -- \
+            utf8::tests \
+            dtoa \
+            error::tests \
+            writer::tests \
+            minify::tests::minify_in_place \
+            jsonc::tests::strips_bom_comments_and_trailing_commas \
+            codec::tests::derive_enums_attributes_generics_newtypes_dom_bridge_and_diagnostics
 
   spdx:
     name: License & SPDX Headers

@@ -89,30 +89,38 @@ fn find_crlf_swar(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// 5-plane nibble-classify lookup tables covering all JSONC outer stop & whitespace bytes:
+/// - bit 0 (`0x01`): `\n` (`0x0A`)
+/// - bit 1 (`0x02`): `"` (`0x22`), `,` (`0x2C`), `/` (`0x2F`)
+/// - bit 2 (`0x04`): `]` (`0x5D`), `}` (`0x7D`)
+/// - bit 3 (`0x08`): `\t` (`0x09`), `\r` (`0x0D`)
+/// - bit 4 (`0x10`): `' '` (`0x20`)
+///
+/// - `strip_jsonc`: `stop = 0x07`, `ws = 0x18`
+#[allow(dead_code)]
+const JSONC_LO_TBL: [u8; 16] = [
+    0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x02, 0x0C, 0x00, 0x02,
+];
+#[allow(dead_code)]
+const JSONC_HI_TBL: [u8; 16] = [
+    0x09, 0x00, 0x12, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+#[allow(dead_code)]
+#[inline(always)]
+fn prefix_xor_u32(mut x: u32) -> u32 {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x
+}
+
 crate::x86_sse2! {
 mod x86_jsonc {
     use super::*;
     use crate::x86_arch::*;
-
-    /// 5-plane nibble-classify lookup tables covering all JSONC outer stop & whitespace bytes:
-    /// - bit 0 (`0x01`): `\n` (`0x0A`)
-    /// - bit 1 (`0x02`): `"` (`0x22`), `,` (`0x2C`), `/` (`0x2F`)
-    /// - bit 2 (`0x04`): `]` (`0x5D`), `}` (`0x7D`)
-    /// - bit 3 (`0x08`): `\t` (`0x09`), `\r` (`0x0D`)
-    /// - bit 4 (`0x10`): `' '` (`0x20`)
-    ///
-    /// - `strip_jsonc`: `stop = 0x07`, `ws = 0x18`
-    /// - `is_jsonc_candidate`: `stop = 0x06`, `ws = 0x19`
-    #[cfg(target_arch = "x86_64")]
-    const JSONC_LO_TBL: [u8; 16] = [
-        0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x08, 0x01, 0x00, 0x02, 0x0C, 0x00, 0x02,
-    ];
-    #[cfg(target_arch = "x86_64")]
-    const JSONC_HI_TBL: [u8; 16] = [
-        0x09, 0x00, 0x12, 0x00, 0x00, 0x04, 0x00, 0x04,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ];
 
     /// Whole-pass AVX-512BW (64 B/iter) + BMI1/BMI2/LZCNT/POPCNT JSONC stripper using a
     /// 5-plane `vpshufb` nibble classifier, in-register 64-byte stop draining (zero reloads
@@ -751,16 +759,6 @@ mod x86_jsonc {
         false
     }
 
-    #[inline(always)]
-    fn prefix_xor_u32(mut x: u32) -> u32 {
-        x ^= x << 1;
-        x ^= x << 2;
-        x ^= x << 4;
-        x ^= x << 8;
-        x ^= x << 16;
-        x
-    }
-
     /// Whole-pass AVX2 (32 B/iter) `is_jsonc_candidate` scanner using branchless `prefix_xor`
     /// string tracking (1 load per 32 B, zero per-string reloads).
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
@@ -1227,6 +1225,561 @@ fn advance_clean_mask32(
     }
 }
 
+/// Shared 32-byte SIMD JSONC stripper loop used by ARM64 NEON and WebAssembly `simd128`.
+#[allow(dead_code)]
+#[inline(always)]
+fn strip_jsonc_simd32(
+    buf: &mut [u8],
+    mut outer32: impl FnMut(*const u8) -> (u32, u32),
+    mut str_stop32: impl FnMut(*const u8) -> u32,
+    mut crlf32: impl FnMut(*const u8) -> u32,
+) -> Result<(), JsonParseError> {
+    let len = buf.len();
+    let mut i = 0usize;
+    let mut line: usize = 1;
+    let mut col: usize = 1;
+
+    if len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+        buf[0] = b' ';
+        buf[1] = b' ';
+        buf[2] = b' ';
+        i = 3;
+    }
+
+    let mut prev_sig: Option<u8> = None;
+    let mut last_sig: Option<(usize, u8)> = None;
+
+    while i < len {
+        while i + 32 <= len {
+            let (stop_mask, ws_mask) = outer32(unsafe { buf.as_ptr().add(i) });
+            if stop_mask == 0 {
+                advance_clean_mask32(buf, i, 32, ws_mask, &mut prev_sig, &mut last_sig);
+                i += 32;
+                col += 32;
+                continue;
+            }
+            let first_stop = stop_mask.trailing_zeros() as usize;
+            if first_stop > 0 {
+                advance_clean_mask32(buf, i, first_stop, ws_mask, &mut prev_sig, &mut last_sig);
+                i += first_stop;
+                col += first_stop;
+            }
+            break;
+        }
+        if i >= len {
+            break;
+        }
+
+        let b = buf[i];
+        match b {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                col += 1;
+            }
+            b'\n' => {
+                i += 1;
+                line += 1;
+                col = 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                col += 1;
+                while i < len {
+                    let mut found = None;
+                    let mut at = i;
+                    while at + 32 <= len {
+                        let m = str_stop32(unsafe { buf.as_ptr().add(at) });
+                        if m != 0 {
+                            found = Some(at + m.trailing_zeros() as usize);
+                            break;
+                        }
+                        at += 32;
+                    }
+                    let stop_pos = match found {
+                        Some(p) => Some(p),
+                        None => find_str_stop_swar(&buf[at..]).map(|p| at + p),
+                    };
+                    if let Some(pos) = stop_pos {
+                        col += pos - i;
+                        i = pos;
+                        let sb = buf[i];
+                        if sb == b'\\' {
+                            i += 1;
+                            col += 1;
+                            if i < len {
+                                if buf[i] == b'\n' {
+                                    line += 1;
+                                    col = 1;
+                                } else {
+                                    col += 1;
+                                }
+                                i += 1;
+                            }
+                        } else if sb == b'"' {
+                            i += 1;
+                            col += 1;
+                            break;
+                        } else {
+                            i += 1;
+                            line += 1;
+                            col = 1;
+                        }
+                    } else {
+                        col += len - i;
+                        i = len;
+                        break;
+                    }
+                }
+                prev_sig = last_sig.map(|(_, ch)| ch);
+                last_sig = Some((start, b'"'));
+            }
+            b'/' if i + 1 < len && buf[i + 1] == b'/' => {
+                let mut at = i + 2;
+                let mut end_pos = None;
+                while at + 32 <= len {
+                    let m = crlf32(unsafe { buf.as_ptr().add(at) });
+                    if m != 0 {
+                        end_pos = Some(at + m.trailing_zeros() as usize);
+                        break;
+                    }
+                    at += 32;
+                }
+                let stop = match end_pos {
+                    Some(p) => p,
+                    None => find_crlf_swar(&buf[at..]).map_or(len, |p| at + p),
+                };
+                let span = stop - i;
+                buf[i..stop].fill(b' ');
+                i = stop;
+                col += span;
+            }
+            b'/' if i + 1 < len && buf[i + 1] == b'*' => {
+                let open_line = line;
+                let open_col = col;
+                buf[i] = b' ';
+                buf[i + 1] = b' ';
+                i += 2;
+                col += 2;
+                let mut closed = false;
+                while i < len {
+                    if buf[i] == b'*' && i + 1 < len && buf[i + 1] == b'/' {
+                        buf[i] = b' ';
+                        buf[i + 1] = b' ';
+                        i += 2;
+                        col += 2;
+                        closed = true;
+                        break;
+                    }
+                    if buf[i] == b'\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        if buf[i] != b'\r' {
+                            buf[i] = b' ';
+                        }
+                        col += 1;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(JsonParseError {
+                        message: String::from("unterminated block comment"),
+                        line: open_line,
+                        col: open_col,
+                    });
+                }
+            }
+            b'}' | b']' => {
+                if let Some((comma_idx, b',')) = last_sig
+                    && !matches!(prev_sig, None | Some(b'{' | b'[' | b',' | b':'))
+                {
+                    buf[comma_idx] = b' ';
+                }
+                prev_sig = last_sig.map(|(_, ch)| ch);
+                last_sig = Some((i, b));
+                i += 1;
+                col += 1;
+            }
+            _ => {
+                prev_sig = last_sig.map(|(_, ch)| ch);
+                last_sig = Some((i, b));
+                i += 1;
+                col += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shared 32-byte branchless `prefix_xor` `is_jsonc_candidate` loop for NEON and WASM `simd128`.
+#[allow(dead_code)]
+#[inline(always)]
+fn is_jsonc_candidate_simd32(
+    bytes: &[u8],
+    mut classify32: impl FnMut(*const u8) -> (u32, u32, u32, u32, u32, u32, u32),
+) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut prev_esc = false;
+    let mut last_was_comma = false;
+
+    while i + 32 <= len {
+        let (quote_mask, bslash_mask, nl_mask, slash_mask, close_mask, comma_mask, ws_no_nl) =
+            classify32(unsafe { bytes.as_ptr().add(i) });
+        let (real_quotes, next_esc) = if bslash_mask == 0 && !prev_esc {
+            (quote_mask, false)
+        } else {
+            let eff_bs = bslash_mask & !u32::from(prev_esc);
+            let starts = eff_bs & !(eff_bs << 1);
+            let (even_c, _) = eff_bs.overflowing_add(starts & 0x5555_5555);
+            let (odd_c, n_esc) = eff_bs.overflowing_add(starts & 0xAAAA_AAAA);
+            let escaped_non_bs = u32::from(prev_esc)
+                | ((even_c & !eff_bs) & 0xAAAA_AAAA)
+                | ((odd_c & !eff_bs) & 0x5555_5555);
+            (quote_mask & !escaped_non_bs, n_esc)
+        };
+        let mut in_str = prefix_xor_u32(real_quotes);
+        if in_string {
+            in_str = !in_str;
+        }
+        let next_in_string = (in_str >> 31) != 0;
+        let inside_body = in_str & !real_quotes;
+        let strictly_outside = !(in_str | real_quotes);
+        if (inside_body & nl_mask) != 0 || (bslash_mask & strictly_outside) != 0 {
+            return is_jsonc_candidate_scalar(bytes);
+        }
+
+        let slash_out = slash_mask & strictly_outside;
+        if slash_out != 0 {
+            let mut sm = slash_out;
+            while sm != 0 {
+                let pos = i + sm.trailing_zeros() as usize;
+                if pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                    return true;
+                }
+                sm &= sm.wrapping_sub(1);
+            }
+        }
+
+        let close_out = close_mask & strictly_outside;
+        let comma_out = comma_mask & strictly_outside;
+        let ws_mask = ws_no_nl | nl_mask;
+        if close_out != 0 {
+            let mut cm = close_out;
+            while cm != 0 {
+                let lane = cm.trailing_zeros() as usize;
+                let before = (!ws_mask) & ((1u32 << lane) - 1);
+                if before != 0 {
+                    let prev_rel = 31 - (before.leading_zeros() as usize);
+                    if bytes[i + prev_rel] == b',' {
+                        return true;
+                    }
+                } else if last_was_comma {
+                    return true;
+                }
+                cm &= cm.wrapping_sub(1);
+            }
+        }
+        if !next_in_string {
+            if comma_out != 0 || last_was_comma {
+                let non_ws = !ws_mask;
+                if non_ws != 0 {
+                    let last_rel = 31 - (non_ws.leading_zeros() as usize);
+                    last_was_comma = bytes[i + last_rel] == b',';
+                }
+            }
+        } else {
+            last_was_comma = false;
+        }
+        in_string = next_in_string;
+        prev_esc = if next_in_string { next_esc } else { false };
+        i += 32;
+    }
+
+    let mut last_sig = if last_was_comma { b',' } else { 0u8 };
+    if in_string {
+        if prev_esc {
+            i = i.saturating_add(1);
+        }
+        while i < len {
+            let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                return false;
+            };
+            i += rel;
+            match bytes[i] {
+                b'\\' => i = i.saturating_add(2),
+                _ => {
+                    i += 1;
+                    break;
+                }
+            }
+        }
+        last_sig = b'"';
+    }
+    while i < len {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'"' => {
+                i += 1;
+                while i < len {
+                    let Some(rel) = find_str_stop_swar(&bytes[i..]) else {
+                        return false;
+                    };
+                    i += rel;
+                    match bytes[i] {
+                        b'\\' => i = i.saturating_add(2),
+                        _ => {
+                            i += 1;
+                            break;
+                        }
+                    }
+                }
+                last_sig = b'"';
+            }
+            b'/' if i + 1 < len && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                return true;
+            }
+            b'}' | b']' if last_sig == b',' => return true,
+            b => {
+                last_sig = b;
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon_jsonc {
+    use super::*;
+    use core::arch::aarch64::*;
+
+    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    #[inline(always)]
+    unsafe fn mask16(m: uint8x16_t, weights: uint8x16_t) -> u32 {
+        unsafe {
+            let w = vandq_u8(m, weights);
+            u32::from(vaddv_u8(vget_low_u8(w))) | (u32::from(vaddv_u8(vget_high_u8(w))) << 8)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mask32(m0: uint8x16_t, m1: uint8x16_t, weights: uint8x16_t) -> u32 {
+        unsafe { mask16(m0, weights) | (mask16(m1, weights) << 16) }
+    }
+
+    pub(super) unsafe fn strip_jsonc_neon(buf: &mut [u8]) -> Result<(), JsonParseError> {
+        unsafe {
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let lo_tbl = vld1q_u8(JSONC_LO_TBL.as_ptr());
+            let hi_tbl = vld1q_u8(JSONC_HI_TBL.as_ptr());
+            let v0f = vdupq_n_u8(0x0F);
+            let v_stop = vdupq_n_u8(0x07);
+            let v_ws = vdupq_n_u8(0x18);
+            let v_q = vdupq_n_u8(b'"');
+            let v_bs = vdupq_n_u8(b'\\');
+            let v_nl = vdupq_n_u8(b'\n');
+            let v_cr = vdupq_n_u8(b'\r');
+
+            strip_jsonc_simd32(
+                buf,
+                |p| {
+                    let (v0, v1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+                    let c0 = vandq_u8(
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v0, v0f)),
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v0)),
+                    );
+                    let c1 = vandq_u8(
+                        vqtbl1q_u8(lo_tbl, vandq_u8(v1, v0f)),
+                        vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v1)),
+                    );
+                    (
+                        mask32(vtstq_u8(c0, v_stop), vtstq_u8(c1, v_stop), weights),
+                        mask32(vtstq_u8(c0, v_ws), vtstq_u8(c1, v_ws), weights),
+                    )
+                },
+                |p| {
+                    let (v0, v1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+                    let m0 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v0, v_q), vceqq_u8(v0, v_bs)),
+                        vceqq_u8(v0, v_nl),
+                    );
+                    let m1 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(v1, v_q), vceqq_u8(v1, v_bs)),
+                        vceqq_u8(v1, v_nl),
+                    );
+                    mask32(m0, m1, weights)
+                },
+                |p| {
+                    let (v0, v1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+                    let m0 = vorrq_u8(vceqq_u8(v0, v_nl), vceqq_u8(v0, v_cr));
+                    let m1 = vorrq_u8(vceqq_u8(v1, v_nl), vceqq_u8(v1, v_cr));
+                    mask32(m0, m1, weights)
+                },
+            )
+        }
+    }
+
+    pub(super) unsafe fn is_jsonc_candidate_neon(bytes: &[u8]) -> bool {
+        unsafe {
+            let weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+            let lo_tbl = vld1q_u8(JSONC_LO_TBL.as_ptr());
+            let hi_tbl = vld1q_u8(JSONC_HI_TBL.as_ptr());
+            let v0f = vdupq_n_u8(0x0F);
+            let v_nl_bit = vdupq_n_u8(0x01);
+            let v_close_bit = vdupq_n_u8(0x04);
+            let v_ws_bit = vdupq_n_u8(0x18);
+            let v_q = vdupq_n_u8(b'"');
+            let v_bs = vdupq_n_u8(b'\\');
+            let v_sl = vdupq_n_u8(b'/');
+            let v_cm = vdupq_n_u8(b',');
+
+            is_jsonc_candidate_simd32(bytes, |p| {
+                let (v0, v1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+                let c0 = vandq_u8(
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v0, v0f)),
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v0)),
+                );
+                let c1 = vandq_u8(
+                    vqtbl1q_u8(lo_tbl, vandq_u8(v1, v0f)),
+                    vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(v1)),
+                );
+                (
+                    mask32(vceqq_u8(v0, v_q), vceqq_u8(v1, v_q), weights),
+                    mask32(vceqq_u8(v0, v_bs), vceqq_u8(v1, v_bs), weights),
+                    mask32(vtstq_u8(c0, v_nl_bit), vtstq_u8(c1, v_nl_bit), weights),
+                    mask32(vceqq_u8(v0, v_sl), vceqq_u8(v1, v_sl), weights),
+                    mask32(
+                        vtstq_u8(c0, v_close_bit),
+                        vtstq_u8(c1, v_close_bit),
+                        weights,
+                    ),
+                    mask32(vceqq_u8(v0, v_cm), vceqq_u8(v1, v_cm), weights),
+                    mask32(vtstq_u8(c0, v_ws_bit), vtstq_u8(c1, v_ws_bit), weights),
+                )
+            })
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_jsonc {
+    use super::*;
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn mask32(m0: v128, m1: v128) -> u32 {
+        u32::from(u8x16_bitmask(m0)) | (u32::from(u8x16_bitmask(m1)) << 16)
+    }
+
+    pub(super) unsafe fn strip_jsonc_wasm(buf: &mut [u8]) -> Result<(), JsonParseError> {
+        unsafe {
+            let lo_tbl = v128_load(JSONC_LO_TBL.as_ptr() as _);
+            let hi_tbl = v128_load(JSONC_HI_TBL.as_ptr() as _);
+            let v0f = u8x16_splat(0x0F);
+            let v_zero = u8x16_splat(0);
+            let v_stop = u8x16_splat(0x07);
+            let v_ws = u8x16_splat(0x18);
+            let v_q = u8x16_splat(b'"');
+            let v_bs = u8x16_splat(b'\\');
+            let v_nl = u8x16_splat(b'\n');
+            let v_cr = u8x16_splat(b'\r');
+
+            strip_jsonc_simd32(
+                buf,
+                |p| {
+                    let (v0, v1) = (v128_load(p as _), v128_load(p.add(16) as _));
+                    let c0 = v128_and(
+                        u8x16_swizzle(lo_tbl, v128_and(v0, v0f)),
+                        u8x16_swizzle(hi_tbl, u8x16_shr(v0, 4)),
+                    );
+                    let c1 = v128_and(
+                        u8x16_swizzle(lo_tbl, v128_and(v1, v0f)),
+                        u8x16_swizzle(hi_tbl, u8x16_shr(v1, 4)),
+                    );
+                    (
+                        mask32(
+                            u8x16_gt(v128_and(c0, v_stop), v_zero),
+                            u8x16_gt(v128_and(c1, v_stop), v_zero),
+                        ),
+                        mask32(
+                            u8x16_gt(v128_and(c0, v_ws), v_zero),
+                            u8x16_gt(v128_and(c1, v_ws), v_zero),
+                        ),
+                    )
+                },
+                |p| {
+                    let (v0, v1) = (v128_load(p as _), v128_load(p.add(16) as _));
+                    let m0 = v128_or(
+                        v128_or(u8x16_eq(v0, v_q), u8x16_eq(v0, v_bs)),
+                        u8x16_eq(v0, v_nl),
+                    );
+                    let m1 = v128_or(
+                        v128_or(u8x16_eq(v1, v_q), u8x16_eq(v1, v_bs)),
+                        u8x16_eq(v1, v_nl),
+                    );
+                    mask32(m0, m1)
+                },
+                |p| {
+                    let (v0, v1) = (v128_load(p as _), v128_load(p.add(16) as _));
+                    let m0 = v128_or(u8x16_eq(v0, v_nl), u8x16_eq(v0, v_cr));
+                    let m1 = v128_or(u8x16_eq(v1, v_nl), u8x16_eq(v1, v_cr));
+                    mask32(m0, m1)
+                },
+            )
+        }
+    }
+
+    pub(super) unsafe fn is_jsonc_candidate_wasm(bytes: &[u8]) -> bool {
+        unsafe {
+            let lo_tbl = v128_load(JSONC_LO_TBL.as_ptr() as _);
+            let hi_tbl = v128_load(JSONC_HI_TBL.as_ptr() as _);
+            let v0f = u8x16_splat(0x0F);
+            let v_zero = u8x16_splat(0);
+            let v_nl_bit = u8x16_splat(0x01);
+            let v_close_bit = u8x16_splat(0x04);
+            let v_ws_bit = u8x16_splat(0x18);
+            let v_q = u8x16_splat(b'"');
+            let v_bs = u8x16_splat(b'\\');
+            let v_sl = u8x16_splat(b'/');
+            let v_cm = u8x16_splat(b',');
+
+            is_jsonc_candidate_simd32(bytes, |p| {
+                let (v0, v1) = (v128_load(p as _), v128_load(p.add(16) as _));
+                let c0 = v128_and(
+                    u8x16_swizzle(lo_tbl, v128_and(v0, v0f)),
+                    u8x16_swizzle(hi_tbl, u8x16_shr(v0, 4)),
+                );
+                let c1 = v128_and(
+                    u8x16_swizzle(lo_tbl, v128_and(v1, v0f)),
+                    u8x16_swizzle(hi_tbl, u8x16_shr(v1, 4)),
+                );
+                (
+                    mask32(u8x16_eq(v0, v_q), u8x16_eq(v1, v_q)),
+                    mask32(u8x16_eq(v0, v_bs), u8x16_eq(v1, v_bs)),
+                    mask32(
+                        u8x16_gt(v128_and(c0, v_nl_bit), v_zero),
+                        u8x16_gt(v128_and(c1, v_nl_bit), v_zero),
+                    ),
+                    mask32(u8x16_eq(v0, v_sl), u8x16_eq(v1, v_sl)),
+                    mask32(
+                        u8x16_gt(v128_and(c0, v_close_bit), v_zero),
+                        u8x16_gt(v128_and(c1, v_close_bit), v_zero),
+                    ),
+                    mask32(u8x16_eq(v0, v_cm), u8x16_eq(v1, v_cm)),
+                    mask32(
+                        u8x16_gt(v128_and(c0, v_ws_bit), v_zero),
+                        u8x16_gt(v128_and(c1, v_ws_bit), v_zero),
+                    ),
+                )
+            })
+        }
+    }
+}
+
 /// Strip JSONC comments, optional leading UTF-8 BOM, and trailing commas from
 /// `buf` in place by overwriting them with ASCII spaces (`b' '`).
 ///
@@ -1251,6 +1804,14 @@ pub fn strip_jsonc_in_place(buf: &mut [u8]) -> Result<(), JsonParseError> {
     if buf.len() >= 32 && crate::detect::avx2() && crate::detect::bmi2_popcnt() {
         // SAFETY: runtime CPUID verified AVX2 + BMI1 + BMI2 + LZCNT + POPCNT.
         return unsafe { x86_jsonc::strip_jsonc_avx2(buf) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if buf.len() >= 32 {
+        return unsafe { neon_jsonc::strip_jsonc_neon(buf) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if buf.len() >= 32 {
+        return unsafe { wasm_jsonc::strip_jsonc_wasm(buf) };
     }
     strip_jsonc_scalar(buf)
 }
@@ -1459,8 +2020,8 @@ pub fn has_leading_jsonc(bytes: &[u8]) -> bool {
 }
 
 /// Scan `bytes` outside JSON string literals for JSONC features (BOM, `//`, `/*`, or
-/// trailing commas `,}` / `,]`). Dispatches AVX-512BW (64 B/iter), AVX2 (32 B/iter), or
-/// scalar/SWAR at runtime. Used on cold error paths before falling back to JSONC.
+/// trailing commas `,}` / `,]`). Dispatches AVX-512BW (64 B/iter), AVX2 (32 B/iter),
+/// ARM64 NEON (32 B/iter), WASM `simd128` (32 B/iter), or scalar/SWAR at runtime.
 pub fn is_jsonc_candidate(bytes: &[u8]) -> bool {
     if has_leading_jsonc(bytes) {
         return true;
@@ -1477,6 +2038,14 @@ pub fn is_jsonc_candidate(bytes: &[u8]) -> bool {
     if bytes.len() >= 32 && crate::detect::avx2() && crate::detect::bmi2_popcnt() {
         // SAFETY: runtime CPUID verified AVX2 + BMI1 + BMI2 + LZCNT + POPCNT.
         return unsafe { x86_jsonc::is_jsonc_candidate_avx2(bytes) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if bytes.len() >= 32 {
+        return unsafe { neon_jsonc::is_jsonc_candidate_neon(bytes) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if bytes.len() >= 32 {
+        return unsafe { wasm_jsonc::is_jsonc_candidate_wasm(bytes) };
     }
     is_jsonc_candidate_scalar(bytes)
 }
@@ -2623,6 +3192,18 @@ mod tests {
                 unsafe { x86_jsonc::strip_jsonc_avx2(&mut avx2) }.unwrap();
                 assert_eq!(avx2, scalar, "avx2 mismatch at pad={pad}");
             }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                let mut neon = doc.as_bytes().to_vec();
+                unsafe { neon_jsonc::strip_jsonc_neon(&mut neon) }.unwrap();
+                assert_eq!(neon, scalar, "neon mismatch at pad={pad}");
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let mut wasm = doc.as_bytes().to_vec();
+                unsafe { wasm_jsonc::strip_jsonc_wasm(&mut wasm) }.unwrap();
+                assert_eq!(wasm, scalar, "wasm mismatch at pad={pad}");
+            }
         }
 
         let unterm = alloc::format!("{{\n  \"a\": 1,\n  /* {} \n  still open", "q".repeat(130));
@@ -2659,6 +3240,10 @@ mod tests {
                 if crate::detect::avx2() && crate::detect::bmi2_popcnt() {
                     assert_eq!(unsafe { x86_jsonc::is_jsonc_candidate_avx2(b) }, exp);
                 }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                assert_eq!(unsafe { neon_jsonc::is_jsonc_candidate_neon(b) }, exp);
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                assert_eq!(unsafe { wasm_jsonc::is_jsonc_candidate_wasm(b) }, exp);
             }
         }
     }
