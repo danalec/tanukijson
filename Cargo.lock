@@ -16,7 +16,7 @@ checksum = "71e43bf0e78432daa82ea656fd0feaba0029a96bb806235146f6c59a4f11c773"
 
 [[package]]
 name = "tanukijson"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bpath",
  "bpath-simd",

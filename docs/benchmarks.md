@@ -1,6 +1,6 @@
 # Benchmarks & Comparative Suite
 
-All numbers below are from `v0.9.0` (`bpath-simd v0.3.0` + built-in zero-dep `tanukijson::codec` + Zen 4 AVX-512BW `SharedBigram23` / `strip_jsonc_avx512` / pre-Rule-0 `TeslaDocReject` / late-strip JSONC NDJSON) on bare-metal `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`), `AMD Ryzen 7 255 w/ Radeon 780M Graphics` (5 cores / 10 threads, runtime-dispatched AVX-512BW), `tmpfs`, `threads=10`.
+All numbers below are from `v0.10.0` (`bpath-simd v0.3.0` + built-in zero-dep `tanukijson::codec` + Fredkin `BitmaskPredicateTape` / Kleene dual-rail pruning + Bonsai-2 `WH-D` `Soft-L1 CSA64` + `SV-GJK++` `48 B` `DSS` + Zen 4 AVX-512BW `SharedBigram23` / `strip_jsonc_avx512` / pre-Rule-0 `TeslaDocReject` / late-strip JSONC NDJSON) on bare-metal `CachyOS` (`Linux 7.3.8-1` / `7.4.0-6-cachyos x86_64`), `AMD Ryzen 7 255 w/ Radeon 780M Graphics` (5 cores / 10 threads, runtime-dispatched AVX-512BW), `tmpfs`, `threads=10`.
 
 ## v0.9.0 Bare-Metal Zen 4 A/B Gains (Baseline → `v0.9.0`)
 

@@ -196,6 +196,7 @@ mod arm {
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86 {
+    #[cfg(not(miri))]
     use crate::x86_arch::{__cpuid, __cpuid_count, _xgetbv};
     use core::sync::atomic::{AtomicU32, Ordering};
     const INIT: u32 = 1 << 0;
@@ -217,6 +218,7 @@ mod x86 {
     pub(super) const F_AVX512CD: u32 = 1 << 16;
     static FEATURES: AtomicU32 = AtomicU32::new(0);
 
+    #[derive(Default)]
     struct RawX86Caps {
         max_basic: u32,
         l0_ebx: u32,
@@ -233,26 +235,33 @@ mod x86 {
         zmm: bool,
     }
 
+    #[cfg(miri)]
     fn read_raw_caps() -> RawX86Caps {
-        let l0 = __cpuid(0);
+        RawX86Caps::default()
+    }
+
+    #[cfg(not(miri))]
+    #[allow(unused_unsafe)]
+    fn read_raw_caps() -> RawX86Caps {
+        let l0 = unsafe { __cpuid(0) };
         let l1 = if l0.eax >= 1 {
-            __cpuid(1)
+            unsafe { __cpuid(1) }
         } else {
             unsafe { core::mem::zeroed() }
         };
         let l7 = if l0.eax >= 7 {
-            __cpuid_count(7, 0)
+            unsafe { __cpuid_count(7, 0) }
         } else {
             unsafe { core::mem::zeroed() }
         };
         let l7_1_eax = if l0.eax >= 7 && l7.eax >= 1 {
-            __cpuid_count(7, 1).eax
+            unsafe { __cpuid_count(7, 1).eax }
         } else {
             0
         };
-        let ext0 = __cpuid(0x8000_0000);
+        let ext0 = unsafe { __cpuid(0x8000_0000) };
         let ext1_ecx = if ext0.eax >= 0x8000_0001 {
-            __cpuid(0x8000_0001).ecx
+            unsafe { __cpuid(0x8000_0001).ecx }
         } else {
             0
         };

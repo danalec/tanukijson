@@ -44,6 +44,10 @@ pub mod store;
 pub mod stripe;
 pub mod wh_csa64;
 
+pub use crate::bitmask_tape::{
+    BitmaskPredicate, BitmaskPredicateTape, IteDag, IteNode, KleeneBool, KleeneMask64,
+    Op as BitmaskOp, PredicateConstraints, TermId, Val as BitmaskVal,
+};
 pub use adaptive::{AdaptiveQuery, AdaptiveStats, EngineRoute, KantorovichUcb1Router};
 pub use batch::{
     ColumnBatch, ColumnData, DEFAULT_BATCH_ROWS, DictCodes, DictGroupAcc, SelectionIter,

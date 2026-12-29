@@ -443,8 +443,9 @@ mod tests {
             assert_roundtrip_shortest(v, "pow2");
             assert_roundtrip_shortest(-v, "neg pow2");
         }
+        let rand_iters = if cfg!(miri) { 256 } else { 50_000 };
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-        for i in 0..50_000 {
+        for i in 0..rand_iters {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;

@@ -18,6 +18,10 @@ pub mod ngram;
 pub mod pack;
 pub mod prefilter;
 pub mod store;
+pub use crate::bitmask_tape::{
+    BitmaskPredicate, BitmaskPredicateTape, IteDag, IteNode, KleeneBool, KleeneMask64,
+    Op as BitmaskOp, PredicateConstraints, TermId, Val as BitmaskVal,
+};
 pub use mask::{
     AndMask, ByteClass, DEFAULT_PAR_CHUNK_BYTES, DocProbeOutcome, JsonMask, LineMatch, MaskBranch,
     NumericRangeOp, compile_nibble_cover, extract_f64_after_key, extract_i64_after_key,
