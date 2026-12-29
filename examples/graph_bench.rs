@@ -607,4 +607,147 @@ fn main() {
         dt_sg_build,
         dt_sg_q,
     );
+
+    // -------------------------------------------------------------------------
+    // [6] Wave 3: Fredkin BitmaskPredicateTape + Bonsai-2 WH-D Soft-L1 CSA64 +
+    //     Occ3 Peeling + Balanced 3-Switch OT + SV-GJK++ DSS GeoJSON + Pseudotime
+    // -------------------------------------------------------------------------
+    use tanukijson::bitmask_tape::{BitmaskPredicate, BitmaskPredicateTape};
+    use tanukijson::graph::{DistrictMode, PseudotimePrecision};
+    use tanukijson::venturi::{WhSoftL1Config, WhSoftL1Index};
+
+    // (a) Fredkin BitmaskPredicateTape 512-row evaluation across 262,144 rows
+    let fred_pred = BitmaskPredicate::xor(
+        BitmaskPredicate::ite(
+            BitmaskPredicate::and(
+                BitmaskPredicate::var(0),
+                BitmaskPredicate::not(BitmaskPredicate::var(1)),
+            ),
+            BitmaskPredicate::or(BitmaskPredicate::var(2), BitmaskPredicate::var(3)),
+            BitmaskPredicate::xor(BitmaskPredicate::var(4), BitmaskPredicate::var(5)),
+        ),
+        BitmaskPredicate::ite(
+            BitmaskPredicate::var(6),
+            BitmaskPredicate::var(7),
+            BitmaskPredicate::not(BitmaskPredicate::var(2)),
+        ),
+    );
+    let fred_tape = BitmaskPredicateTape::compile(&fred_pred);
+    let mut fred_out = SelectionMask::none(0);
+    let t_fred = Instant::now();
+    for _ in 0..20 {
+        fred_out.eval_predicate_tape(&fred_tape, &pred_refs[..8], n_mask_rows);
+    }
+    let dt_fred = t_fred.elapsed().as_secs_f64() * 1e3 / 20.0;
+    let fred_hits = fred_out.count_ones();
+
+    // (b) Bonsai-2 WH-D Preconditioned Soft-L1 CSA64 vs Brute-Force on 16,384 x 16-D Vectors (with 60x outlier channel!)
+    let wh_rows = 16_384usize;
+    let wh_dim = 16usize;
+    let mut wh_flat = Vec::with_capacity(wh_rows * wh_dim);
+    for r in 0..wh_rows {
+        let ph = (r as f64) * 0.031;
+        for m in 0..wh_dim {
+            let scale = if m == 2 { 60.0 } else { 1.0 };
+            wh_flat.push(scale * (ph * ((m + 1) as f64)).sin());
+        }
+    }
+    let t_wh_b = Instant::now();
+    let wh_idx =
+        WhSoftL1Index::from_rows(wh_dim, wh_flat.clone(), None, WhSoftL1Config::default()).unwrap();
+    let dt_wh_build = t_wh_b.elapsed().as_secs_f64() * 1e3;
+    let mut wh_q = [0.0_f64; 16];
+    wh_q.copy_from_slice(&wh_flat[777 * wh_dim..778 * wh_dim]);
+    wh_q[0] += 0.08;
+    wh_q[2] += 0.25;
+
+    let t_wh_q = Instant::now();
+    let mut wh_hits_len = 0usize;
+    let mut wh_stats = Default::default();
+    for _ in 0..50 {
+        let (h, st) = wh_idx.query_within_budget(&wh_q, 0.05, 1.25).unwrap();
+        wh_hits_len = h.len();
+        wh_stats = st;
+    }
+    let dt_wh_q = t_wh_q.elapsed().as_secs_f64() * 1e3 / 50.0;
+
+    let t_wh_bf = Instant::now();
+    let mut bf_hits_len = 0usize;
+    for _ in 0..50 {
+        bf_hits_len = (0..wh_rows)
+            .filter(|&r| wh_idx.exact_soft_l1(r, &wh_q, 0.05) <= 1.25 + 1e-12)
+            .count();
+    }
+    let dt_wh_bf = t_wh_bf.elapsed().as_secs_f64() * 1e3 / 50.0;
+    assert_eq!(wh_hits_len, bf_hits_len);
+
+    // (c) Occ3Tree XOR-leaf peeling (50k grid), Balanced 3-Switch OT (8 shards on 50k grid),
+    //     Pseudotime (16 waypoints, f32 CompactGraph on 50k grid), and SV-GJK++ 48B DSS on 10k GeoJSON
+    let t_peel = Instant::now();
+    let peel_res = g.peel_leaf_trees();
+    let dt_peel = t_peel.elapsed().as_secs_f64() * 1e3;
+
+    let t_part = Instant::now();
+    let part_res = g
+        .balanced_partition(
+            Some(&sources[..8]),
+            8,
+            None,
+            None,
+            DistrictMode::Horizon3Switch,
+        )
+        .unwrap();
+    let dt_part = t_part.elapsed().as_secs_f64() * 1e3;
+
+    let t_pt = Instant::now();
+    let pt_res = g
+        .pseudotime(0, 16, PseudotimePrecision::F32, 20, 1e-5)
+        .unwrap();
+    let dt_pt = t_pt.elapsed().as_secs_f64() * 1e3;
+
+    // Coherent convex GeoJSON query polygon near corner `(-46.60, -23.50)` on 10,000-node GeoJSON graph (`100` hits inside, `9,900` outside!)
+    let geo_poly = [
+        [-46.6005, -23.5005],
+        [-46.5905, -23.5005],
+        [-46.5905, -23.4905],
+        [-46.6005, -23.4905],
+    ];
+    let t_gjk = Instant::now();
+    let (gjk_hits, dss_exits) = gg.nodes_within_convex_polygon_gjk(&geo_poly, 0.0).unwrap();
+    let dt_gjk = t_gjk.elapsed().as_secs_f64() * 1e3;
+
+    println!("\n[6] Wave 3 bpath-qft & Fredkin Optimizations:");
+    println!(
+        "    Fredkin BitmaskPredicateTape (262k rows, 8 vars, {} ops): {:.3} ms (hits={fred_hits})",
+        fred_tape.ops.len(),
+        dt_fred,
+    );
+    println!(
+        "    Bonsai-2 WH-D Soft-L1 CSA64 (16k x 16D, 60x outlier, crest {:.1} -> {:.1}): {:.3} ms vs {:.3} ms brute-force ({:.1}x, exact_evals={}/{}, hits={wh_hits_len}, build {:.2} ms)",
+        wh_stats.raw_span_crest_ratio,
+        wh_stats.wh_span_crest_ratio,
+        dt_wh_q,
+        dt_wh_bf,
+        dt_wh_bf / dt_wh_q.max(1e-9),
+        wh_stats.exact_evals,
+        wh_rows,
+        dt_wh_build,
+    );
+    println!(
+        "    Occ3 XOR-leaf 2-core peel (50k): {:.2} ms (core={}) | Balanced 3-Switch OT (8 shards, 50k): {:.2} ms (max_ov={:.1}, 2sw={}, 3sw={})",
+        dt_peel,
+        peel_res.core_vertices.len(),
+        dt_part,
+        part_res.stats.max_overload,
+        part_res.stats.two_switches,
+        part_res.stats.three_switches,
+    );
+    println!(
+        "    Pseudotime Compact f32 (16 wp, 50k): {:.2} ms ({} iters) | GeoJSON SV-GJK++ 48B DSS (10k nodes): {:.3} ms (hits={}, DSS 1-probe exits={})",
+        dt_pt,
+        pt_res.iterations,
+        dt_gjk,
+        gjk_hits.len(),
+        dss_exits,
+    );
 }

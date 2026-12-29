@@ -26,9 +26,12 @@ mod graph_breakout;
 mod graph_ext;
 #[path = "graph_wave2.rs"]
 mod graph_wave2;
+#[path = "graph_wave3.rs"]
+mod graph_wave3;
 
 pub use crate::bpath_prim::{
-    Csa64HorizonSieve, csa64_horizon_sieve, csa64_horizon_sieve_batch, csa64_popcnt_words,
+    Csa64HorizonSieve, EpochSparseMap, OCC3_SLOTS, Occ3Tree, csa64_horizon_sieve,
+    csa64_horizon_sieve_batch, csa64_popcnt_words,
 };
 pub use backend::{
     BiCsrGraph, BoundMode, BpathError, CompactGraph, CompactSettledEntry, CompactWorkspace,
@@ -55,6 +58,14 @@ pub use graph_wave2::{
     bellman_ford_potentials, build_calibrated_tesla_valve_graph, build_tesla_escape_graph,
     calibrate_tesla_potentials, hub_rendezvous_join, implicit_bidir_rcspp, johnson_reweight,
     route_tesla_escape, solve_batch, solve_batch_compact, sparse_batch_csr,
+};
+pub use graph_wave3::{
+    BalancedPartitionResult, DistrictMode, ElasticDistrictStats, GRAPH6_MAX_VERTICES,
+    GraphMotifAudit, KantorovichArena, MultiPortalSolution, Occ3PeelResult, PortalSpec,
+    PseudotimePrecision, PseudotimeResult, WassersteinOtResult, audit_motifs_bitparallel,
+    balanced_graph_partition, bitmatrix_fnv1a64, elastic_horizon_switch, graph6_decode,
+    graph6_encode, kantorovich_gs_potentials, multi_portal_laguerre_solve, occ3_singleton_peel,
+    pseudotime_solve, wasserstein1_ot_solve, waypoint_pseudotime_refine,
 };
 
 use crate::tesla::ngram::{JsonSig512, build_sig512};
@@ -3388,6 +3399,186 @@ impl JsonGraph {
         })
     }
 
+    // ========================================================================
+    // Wave 3: Occ3 Peeling, Wasserstein-1 OT, Multi-Portal Laguerre, 2/3-Switch
+    //         Districting, `graph6` + `POPCNT` Motif Audit, Pseudotime & Geo GJK
+    // ========================================================================
+
+    /// Single-pass $O(|V| + |E|)$ `Occ3Tree` XOR-leaf degree-1 tree peeling, isolating the
+    /// cyclic $\ge 2$-core and leaf-to-root parent tree hierarchy.
+    #[must_use]
+    pub fn peel_leaf_trees(&self) -> Occ3PeelResult {
+        graph_wave3::occ3_singleton_peel(self.active_csr())
+    }
+
+    /// Solve semi-discrete Wasserstein-1 Optimal Transport between `sites` (`site_target_masses`)
+    /// and vertex measure `vertex_masses` (`len == num_nodes()`).
+    pub fn wasserstein1_ot(
+        &self,
+        sites: &[u32],
+        site_target_masses: &[f64],
+        vertex_masses: &[f64],
+        max_sweeps: usize,
+    ) -> Result<WassersteinOtResult, GraphError> {
+        Ok(graph_wave3::wasserstein1_ot_solve(
+            self.active_csr(),
+            sites,
+            site_target_masses,
+            vertex_masses,
+            max_sweeps,
+        )?)
+    }
+
+    /// Project multi-anchor facilities or GeoJSON polygon portals simultaneously in a single
+    /// signed-seed wavefront, eliminating 1-edge point-snap detour distortion.
+    pub fn multi_portal_laguerre(
+        &self,
+        portals: &[PortalSpec<'_>],
+        node_demand: Option<&[f64]>,
+        budget: Option<f64>,
+        point_snap_only: bool,
+    ) -> Result<MultiPortalSolution, GraphError> {
+        let csr = self.active_csr();
+        with_workspace(|ws| {
+            Ok(graph_wave3::multi_portal_laguerre_solve(
+                ws,
+                csr,
+                portals,
+                node_demand,
+                budget,
+                point_snap_only,
+            )?)
+        })
+    }
+
+    /// Partition `self` into `k` capacity-balanced territories via `solve_batch` +
+    /// [`kantorovich_gs_potentials`] + Critical-Horizon `2-switch` / Kempe `3-switch` relays.
+    pub fn balanced_partition(
+        &self,
+        sites: Option<&[u32]>,
+        k: usize,
+        vertex_weights: Option<&[f64]>,
+        capacities: Option<&[f64]>,
+        mode: DistrictMode,
+    ) -> Result<BalancedPartitionResult, GraphError> {
+        let csr = self.active_csr();
+        with_workspace(|ws| {
+            Ok(graph_wave3::balanced_graph_partition(
+                ws,
+                csr,
+                sites,
+                k,
+                vertex_weights,
+                capacities,
+                mode,
+            )?)
+        })
+    }
+
+    /// Export this graph's active undirected simple topology into canonical Brendan McKay `graph6`
+    /// ASCII format (`num_nodes() <= 258,047`).
+    pub fn to_graph6(&self) -> Result<String, GraphError> {
+        Ok(graph_wave3::graph6_encode(self.active_csr())?)
+    }
+
+    /// Construct an undirected unit-weight [`JsonGraph`] from a Brendan McKay `graph6` ASCII string.
+    pub fn from_graph6(g6: &str) -> Result<Self, GraphError> {
+        let csr = graph_wave3::graph6_decode(g6)?;
+        Ok(Self::from_csr(csr, false))
+    }
+
+    /// Bit-parallel 64-bit `POPCNT` / `CSA64` structural motif & FNV-1a64 certificate audit
+    /// (exact triangles, 4-cycles, and maximum common neighbors).
+    #[must_use]
+    pub fn audit_motifs_bitparallel(&self) -> GraphMotifAudit {
+        graph_wave3::audit_motifs_bitparallel(self.active_csr())
+    }
+
+    /// Multi-waypoint Wanderlust/Palantir geodesic pseudotime ordering anchored at `root`.
+    pub fn pseudotime(
+        &self,
+        root: u32,
+        num_waypoints: usize,
+        precision: PseudotimePrecision,
+        max_iter: usize,
+        tol: f64,
+    ) -> Result<PseudotimeResult, GraphError> {
+        let csr = self.active_csr();
+        with_workspace(|ws| {
+            Ok(graph_wave3::pseudotime_solve(
+                ws,
+                csr,
+                root,
+                num_waypoints,
+                precision,
+                max_iter,
+                tol,
+            )?)
+        })
+    }
+
+    /// Filter GeoJSON graph vertices inside an arbitrary (convex or non-convex) polygon `ring`
+    /// using zero-heap Shewchuk/Dekker [`crate::geo_exact::point_in_polygon_exact`].
+    pub fn nodes_in_polygon_exact(
+        &self,
+        ring: &[[f64; 2]],
+        include_boundary: bool,
+    ) -> Result<Vec<u32>, GraphError> {
+        let coords = self.coords.as_ref().ok_or(GraphError::InvalidSpec(
+            "nodes_in_polygon_exact requires a GeoJSON spatial graph with vertex coordinates",
+        ))?;
+        let mut out = Vec::new();
+        for (i, &(lon, lat)) in coords.iter().enumerate() {
+            let cls = crate::geo_exact::point_in_polygon_exact([lon, lat], ring);
+            if cls > 0 || (include_boundary && cls == 0) {
+                out.push(i as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Filter GeoJSON graph vertices within planar Euclidean distance `<= max_distance` of a
+    /// convex polygon/corridor `convex_poly` using `SV-GJK++` with a persistent 48-byte `DSS`
+    /// separating-hyperplane warm-start cache (`95%+` 1-probe early exits on coherent streets),
+    /// returning `(node_id, exact_planar_distance)` pairs alongside total `dss_early_exits`.
+    pub fn nodes_within_convex_polygon_gjk(
+        &self,
+        convex_poly: &[[f64; 2]],
+        max_distance: f64,
+    ) -> Result<(Vec<(u32, f64)>, usize), GraphError> {
+        let coords = self.coords.as_ref().ok_or(GraphError::InvalidSpec(
+            "nodes_within_convex_polygon_gjk requires a GeoJSON spatial graph",
+        ))?;
+        if convex_poly.is_empty() || !max_distance.is_finite() || max_distance < 0.0 {
+            return Err(GraphError::InvalidSpec(
+                "convex_poly must be non-empty and max_distance >= 0.0",
+            ));
+        }
+        let mut cache = crate::geo_exact::SimplexCache48::default();
+        let mut hits = Vec::new();
+        let mut dss_exits = 0usize;
+        for (i, &(lon, lat)) in coords.iter().enumerate() {
+            let pt = [[lon, lat]];
+            // When max_distance == 0, DSS separating hyperplane immediately prunes in 1 dot-product probe!
+            let use_cache = if max_distance == 0.0 {
+                Some(&mut cache)
+            } else {
+                None
+            };
+            if let Some(cert) =
+                crate::geo_exact::sv_gjk_convex_polygons_2d(convex_poly, &pt, 1e-9, 32, use_cache)
+            {
+                if cert.dss_early_exit {
+                    dss_exits += 1;
+                }
+                if cert.distance <= max_distance + 1e-9 {
+                    hits.push((i as u32, cert.distance));
+                }
+            }
+        }
+        Ok((hits, dss_exits))
+    }
+
     /// Exact Resource-Constrained Shortest Path (`RCSPP`) minimizing `self` (cost) subject to
     /// cumulative `resource_graph` weight `<= max_resource`, using dual sublinear resource cones
     /// and adaptive Meet-in-the-Middle Pareto join ([`adaptive_mitm_rcspp`]).
@@ -4423,5 +4614,124 @@ mod tests {
         assert_eq!(cdcl_stats.xors_extracted, 1);
         assert!(sat.var_value(vars[0]) ^ sat.var_value(vars[1]) ^ sat.var_value(vars[2]));
         assert_eq!(vars.iter().filter(|&&v| sat.var_value(v)).count(), 3);
+    }
+
+    #[test]
+    fn wave3_occ3_peel_ot_laguerre_3switch_graph6_motifs_pseudotime_and_geo_gjk() {
+        // 1. Occ3Tree XOR-leaf singleton peeling: 4-cycle (0-1-2-3-0) + attached 3-node tail (3-4-5-6)
+        let tailed_nd = concat!(
+            "{\"u\":0,\"v\":1,\"w\":1.0}\n",
+            "{\"u\":1,\"v\":2,\"w\":1.0}\n",
+            "{\"u\":2,\"v\":3,\"w\":1.0}\n",
+            "{\"u\":3,\"v\":0,\"w\":1.0}\n",
+            "{\"u\":3,\"v\":4,\"w\":1.0}\n",
+            "{\"u\":4,\"v\":5,\"w\":1.0}\n",
+            "{\"u\":5,\"v\":6,\"w\":1.0}\n",
+        );
+        let gt =
+            JsonGraph::from_ndjson_u32_edges(tailed_nd, "/u", "/v", Some("/w"), false).unwrap();
+        let peel = gt.peel_leaf_trees();
+        assert_eq!(peel.core_vertices, vec![0, 1, 2, 3]);
+        assert_eq!(peel.peel_order, vec![6, 5, 4]);
+        assert_eq!(peel.parent[6], 5);
+        assert_eq!(peel.parent[5], 4);
+        assert_eq!(peel.parent[4], 3);
+
+        // 2. Canonical `graph6` round-trip & bit-parallel `POPCNT` motif audit (K4 complete graph: 4 triangles, 3 C4s!)
+        let k4_nd = concat!(
+            "{\"u\":0,\"v\":1}\n",
+            "{\"u\":0,\"v\":2}\n",
+            "{\"u\":0,\"v\":3}\n",
+            "{\"u\":1,\"v\":2}\n",
+            "{\"u\":1,\"v\":3}\n",
+            "{\"u\":2,\"v\":3}\n",
+        );
+        let gk4 = JsonGraph::from_ndjson_u32_edges(k4_nd, "/u", "/v", None, false).unwrap();
+        let g6 = gk4.to_graph6().unwrap();
+        assert_eq!(g6, "C~");
+        let gk4_dec = JsonGraph::from_graph6(&g6).unwrap();
+        let mot1 = gk4.audit_motifs_bitparallel();
+        let mot2 = gk4_dec.audit_motifs_bitparallel();
+        assert_eq!(mot1, mot2);
+        assert_eq!(mot1.undirected_edges, 6);
+        assert_eq!(mot1.triangles, 4);
+        assert_eq!(mot1.four_cycles, 3);
+        assert_eq!(mot1.max_common_neighbors, 2);
+
+        // 3. Wasserstein-1 OT, Multi-Portal Laguerre, Balanced 3-Switch Partition & Pseudotime on 8x8 Grid
+        let mut grid_nd = String::new();
+        for r in 0..8u32 {
+            for c in 0..8u32 {
+                let u = r * 8 + c;
+                if c + 1 < 8 {
+                    let _ = writeln!(grid_nd, "{{\"u\":{u},\"v\":{},\"w\":10.0}}", u + 1);
+                }
+                if r + 1 < 8 {
+                    let _ = writeln!(grid_nd, "{{\"u\":{u},\"v\":{},\"w\":10.0}}", u + 8);
+                }
+            }
+        }
+        let g8 = JsonGraph::from_ndjson_u32_edges(&grid_nd, "/u", "/v", Some("/w"), false).unwrap();
+        let v_masses = vec![1.0_f64; 64];
+        let ot = g8
+            .wasserstein1_ot(&[0, 63], &[32.0, 32.0], &v_masses, 32)
+            .unwrap();
+        assert!(ot.wasserstein1 > 0.0);
+        assert!(ot.max_mass_error <= 4.0);
+
+        let portals = [
+            PortalSpec {
+                anchors: &[0, 1, 8],
+                entry_costs: &[0.0, 2.0, 2.0],
+            },
+            PortalSpec {
+                anchors: &[63, 62, 55],
+                entry_costs: &[0.0, 2.0, 2.0],
+            },
+        ];
+        let mp_cone = g8
+            .multi_portal_laguerre(&portals, None, None, false)
+            .unwrap();
+        let mp_snap = g8
+            .multi_portal_laguerre(&portals, None, None, true)
+            .unwrap();
+        assert!(mp_cone.peak_anchor_load < mp_snap.peak_anchor_load);
+
+        let part = g8
+            .balanced_partition(
+                Some(&[0, 7, 56, 63]),
+                4,
+                None,
+                Some(&[16.0, 16.0, 16.0, 16.0]),
+                DistrictMode::Horizon3Switch,
+            )
+            .unwrap();
+        assert!(part.stats.max_overload <= 1e-6);
+        assert_eq!(part.cell_loads, vec![16.0, 16.0, 16.0, 16.0]);
+
+        let pt_f64 = g8
+            .pseudotime(0, 8, PseudotimePrecision::F64, 30, 1e-6)
+            .unwrap();
+        let pt_f32 = g8
+            .pseudotime(0, 8, PseudotimePrecision::F32, 30, 1e-6)
+            .unwrap();
+        assert!(pt_f64.pseudotime[0].abs() < 1e-9);
+        assert!((pt_f64.pseudotime[63] - 1.0).abs() < 0.05);
+        assert!((pt_f64.pseudotime[63] - pt_f32.pseudotime[63]).abs() < 1e-3);
+
+        // 4. GeoJSON Exact StackExpansion Point-in-Polygon & SV-GJK++ DSS Spatial Query
+        let geojson = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "geometry": { "type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [10.0, 10.0], [11.0, 10.0]] } }
+            ]
+        }"#;
+        let gg = JsonGraph::from_geojson_linestrings(geojson, GeoMetric::Euclidean, false).unwrap();
+        let poly = [[-0.5, -0.5], [1.5, -0.5], [1.5, 0.5], [-0.5, 0.5]];
+        let inside = gg.nodes_in_polygon_exact(&poly, true).unwrap();
+        assert_eq!(inside.len(), 2);
+        let (gjk_hits, dss_exits) = gg.nodes_within_convex_polygon_gjk(&poly, 0.0).unwrap();
+        assert_eq!(gjk_hits.len(), 2);
+        assert!(dss_exits >= 1);
     }
 }

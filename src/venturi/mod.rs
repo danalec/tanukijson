@@ -42,8 +42,9 @@ pub mod plan;
 pub mod projector;
 pub mod store;
 pub mod stripe;
+pub mod wh_csa64;
 
-pub use adaptive::{AdaptiveQuery, AdaptiveStats, EngineRoute};
+pub use adaptive::{AdaptiveQuery, AdaptiveStats, EngineRoute, KantorovichUcb1Router};
 pub use batch::{
     ColumnBatch, ColumnData, DEFAULT_BATCH_ROWS, DictCodes, DictGroupAcc, SelectionIter,
     SelectionMask,
@@ -63,6 +64,10 @@ pub use stripe::{
     DICT_WIDTH_2BIT, DICT_WIDTH_4BIT, ENC_DELTA_PACKED, ENC_FOR_PACKED, ENC_INT_DICT, ENC_RAW,
     ENC_RLE, FORMAT_VERSION, FORMAT_VERSION_V1, ResidualDescriptor, STRIPE_MAGIC, STRIPE_MAGIC_V1,
     ShredConfig, ShreddedStripe, StripeCatalog, StripeCatalogEntry, StripeFooter, ZoneMap,
+};
+pub use wh_csa64::{
+    WH_MAX_BANKS, WH_MAX_DIM, WhSoftL1Config, WhSoftL1Hit, WhSoftL1Index, WhSoftL1Stats,
+    wh_signflip_fwd_f64, wh_signflip_inv_f64,
 };
 
 #[cfg(test)]

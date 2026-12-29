@@ -159,6 +159,149 @@ pub struct AdaptiveStats {
     pub rows_matched: usize,
 }
 
+/// Discounted Kantorovich-UCB1 adaptive multi-arm strategy router (distilled from `bpath-qft`
+/// and `bpath-rs/bpath-geom`), balancing exponentially-discounted empirical efficiency,
+/// UCB1 exploration, and Kantorovich crowding penalties across non-stationary NDJSON streams.
+#[derive(Clone, Debug)]
+pub struct KantorovichUcb1Router {
+    num_arms: usize,
+    gamma: f64,
+    tau0: f64,
+    c_ucb: f64,
+    lambda_kant: f64,
+    cost_ref: f64,
+    mu0: Vec<f64>,
+    pulls: Vec<f64>,
+    rewards: Vec<f64>,
+    total_updates: u64,
+}
+
+impl KantorovichUcb1Router {
+    /// Construct a router over `num_arms >= 1` strategies with discount `0 < gamma <= 1`,
+    /// prior weight `tau0 > 0`, exploration `c_ucb >= 0`, crowding penalty `lambda_kant >= 0`,
+    /// reference cost `cost_ref > 0`, and optional per-arm priors `priors`.
+    pub fn new(
+        num_arms: usize,
+        gamma: f64,
+        tau0: f64,
+        c_ucb: f64,
+        lambda_kant: f64,
+        cost_ref: f64,
+        priors: Option<&[f64]>,
+    ) -> Result<Self, &'static str> {
+        if num_arms == 0 {
+            return Err("KantorovichUcb1Router requires num_arms >= 1");
+        }
+        if !(0.0 < gamma && gamma <= 1.0)
+            || !tau0.is_finite()
+            || tau0 <= 0.0
+            || !c_ucb.is_finite()
+            || c_ucb < 0.0
+            || !lambda_kant.is_finite()
+            || lambda_kant < 0.0
+            || !cost_ref.is_finite()
+            || cost_ref <= 0.0
+        {
+            return Err("invalid KantorovichUcb1Router hyperparameters");
+        }
+        let mu0 = match priors {
+            Some(p) => {
+                if p.len() != num_arms || !p.iter().all(|x| x.is_finite()) {
+                    return Err("priors length must equal num_arms with finite values");
+                }
+                p.to_vec()
+            }
+            None => vec![0.5; num_arms],
+        };
+        Ok(Self {
+            num_arms,
+            gamma,
+            tau0,
+            c_ucb,
+            lambda_kant,
+            cost_ref,
+            mu0,
+            pulls: vec![0.0; num_arms],
+            rewards: vec![0.0; num_arms],
+            total_updates: 0,
+        })
+    }
+
+    /// Default non-stationary stream router (`gamma = 0.90`, `tau0 = 1.0`, `c_ucb = 0.18`,
+    /// `lambda_kant = 0.05`, `cost_ref = 1.0`).
+    pub fn with_defaults(num_arms: usize) -> Result<Self, &'static str> {
+        Self::new(num_arms, 0.90, 1.0, 0.18, 0.05, 1.0, None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn num_arms(&self) -> usize {
+        self.num_arms
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn total_updates(&self) -> u64 {
+        self.total_updates
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pulls(&self) -> &[f64] {
+        &self.pulls
+    }
+
+    /// Compute current Kantorovich-UCB1 acquisition scores across all arms.
+    #[must_use]
+    pub fn scores(&self, crowding_penalties: Option<&[f64]>) -> Vec<f64> {
+        let tot_pulls: f64 = self.pulls.iter().sum();
+        let fair_share = 1.0 / (self.num_arms as f64);
+        let log_term = (2.0 + tot_pulls).ln();
+        let mut out = Vec::with_capacity(self.num_arms);
+        for a in 0..self.num_arms {
+            let denom = self.tau0 + self.pulls[a];
+            let mean_r = (self.tau0 * self.mu0[a] + self.rewards[a]) / denom;
+            let bonus = self.c_ucb * (log_term / denom).sqrt();
+            let phi_k = crowding_penalties
+                .and_then(|cp| cp.get(a).copied())
+                .unwrap_or_else(|| (self.pulls[a] / (tot_pulls + 1.0) - fair_share).max(0.0));
+            out.push(mean_r + bonus - self.lambda_kant * phi_k);
+        }
+        out
+    }
+
+    /// Select the highest-scoring arm index `0..num_arms`.
+    #[must_use]
+    pub fn select_arm(&self, crowding_penalties: Option<&[f64]>) -> usize {
+        let sc = self.scores(crowding_penalties);
+        let (mut best_i, mut best_v) = (0usize, f64::NEG_INFINITY);
+        for (i, &v) in sc.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        best_i
+    }
+
+    /// Apply exponential forgetting `gamma` and record `(reward, cost)` for `arm`.
+    pub fn update(&mut self, arm: usize, reward: f64, cost: f64) {
+        if arm >= self.num_arms || !reward.is_finite() || !cost.is_finite() {
+            return;
+        }
+        for p in &mut self.pulls {
+            *p *= self.gamma;
+        }
+        for r in &mut self.rewards {
+            *r *= self.gamma;
+        }
+        self.pulls[arm] += 1.0;
+        let norm_r = reward / (1.0 + 0.15 * (cost.max(0.0) / self.cost_ref)).sqrt();
+        self.rewards[arm] += norm_r;
+        self.total_updates += 1;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AdaptivePred<'a> {
     StrEq {
@@ -867,6 +1010,149 @@ impl<'a> AdaptiveQuery<'a> {
         Ok(st)
     }
 
+    /// Build a [`KantorovichUcb1Router`] sized for this query's eligible [`EngineRoute`] arms
+    /// (`0..pred_masks.len()` = `TeslaDiode` arms, last arm = `VenturiLaminar`).
+    pub fn new_router(&self) -> KantorovichUcb1Router {
+        KantorovichUcb1Router::with_defaults(self.pred_masks.len() + 1).unwrap()
+    }
+
+    /// Execute on `&str` using an online [`KantorovichUcb1Router`] to select between `TeslaDiode`
+    /// predicate arms and `VenturiLaminar` in $O(1)$ without re-scanning an 8 KiB pilot window on
+    /// every stream chunk, automatically adapting to selectivity regime shifts.
+    pub fn execute_with_router<F: FnMut(&ColumnBatch, &SelectionMask)>(
+        &self,
+        input: &str,
+        router: &mut KantorovichUcb1Router,
+        on_batch: F,
+    ) -> Result<AdaptiveStats, JsonParseError> {
+        self.execute_bytes_core_with_router::<false, _>(input.as_bytes(), router, on_batch)
+    }
+
+    /// Execute on UTF-8 `&[u8]` using an online [`KantorovichUcb1Router`].
+    pub fn execute_bytes_with_router<F: FnMut(&ColumnBatch, &SelectionMask)>(
+        &self,
+        bytes: &[u8],
+        router: &mut KantorovichUcb1Router,
+        on_batch: F,
+    ) -> Result<AdaptiveStats, JsonParseError> {
+        self.execute_bytes_core_with_router::<true, _>(bytes, router, on_batch)
+    }
+
+    fn execute_bytes_core_with_router<
+        const CHECK_UTF8: bool,
+        F: FnMut(&ColumnBatch, &SelectionMask),
+    >(
+        &self,
+        bytes: &[u8],
+        router: &mut KantorovichUcb1Router,
+        mut on_batch: F,
+    ) -> Result<AdaptiveStats, JsonParseError> {
+        let hdr = probe_header(bytes);
+        if hdr.is_empty() || self.plan.is_empty() {
+            if CHECK_UTF8 {
+                let _ = crate::utf8::validate_utf8_str(bytes)?;
+            }
+            return Ok(AdaptiveStats::default());
+        }
+        if let Some(predicate_idx) = self.try_doc_reject(bytes) {
+            // Document rejected before Stage 1: reward corresponding Tesla arm if present!
+            if let Some(arm) = self
+                .pred_masks
+                .iter()
+                .position(|&(i, _)| i == predicate_idx)
+                && arm < router.num_arms()
+            {
+                router.update(arm, 1.0, 0.05);
+            }
+            return Ok(AdaptiveStats {
+                route: Some(EngineRoute::TeslaDocReject { predicate_idx }),
+                format: AutoFormat::Json,
+                pilot_lines: 0,
+                pilot_hits: 0,
+                rows_matched: 0,
+            });
+        }
+        if hdr.is_leading_jsonc() || hdr.is_stream_vault() || self.pred_masks.is_empty() {
+            return if CHECK_UTF8 {
+                self.execute_bytes(bytes, on_batch)
+            } else {
+                // SAFETY: caller entered via `execute_with_router(&str)`.
+                let s = unsafe { core::str::from_utf8_unchecked(bytes) };
+                self.execute(s, on_batch)
+            };
+        }
+
+        let n_tesla = self.pred_masks.len();
+        let expected_arms = n_tesla + 1;
+        let arm = if router.num_arms() == expected_arms {
+            router.select_arm(None)
+        } else {
+            n_tesla
+        };
+        let (route, mask_opt) = if arm < n_tesla {
+            let (pidx, ref m) = self.pred_masks[arm];
+            (
+                EngineRoute::TeslaDiode {
+                    predicate_idx: pidx,
+                },
+                Some(m),
+            )
+        } else {
+            (EngineRoute::VenturiLaminar, None)
+        };
+
+        let mut total_rows_seen = 0usize;
+        let res =
+            self.run_seq_route::<CHECK_UTF8>(bytes, route, mask_opt, 0, 0, false, &mut |b, sel| {
+                total_rows_seen += b.len();
+                on_batch(b, sel);
+            });
+        match res {
+            Ok(st) => {
+                if router.num_arms() == expected_arms {
+                    // Estimate true stream selectivity `sel_ratio` and reward the arm that matches
+                    // `self.bypass_threshold`!
+                    let est_total_lines = (bytes.len() / 64).max(total_rows_seen).max(1);
+                    let sel_ratio = if arm < n_tesla {
+                        // In TeslaDiode, `total_rows_seen` is the number of prefilter survivor lines!
+                        (total_rows_seen as f64 / est_total_lines as f64).clamp(0.0, 1.0)
+                    } else {
+                        (st.rows_matched as f64 / total_rows_seen.max(1) as f64).clamp(0.0, 1.0)
+                    };
+                    let thresh = self.bypass_threshold.clamp(0.02, 0.80);
+                    let (reward, cost) = if arm < n_tesla {
+                        // TeslaDiode shines when `sel_ratio <= thresh` and pays copy+double-scan penalty when dense!
+                        let r = if sel_ratio <= thresh {
+                            1.0 - 0.5 * (sel_ratio / thresh)
+                        } else {
+                            (0.35 * (1.0 - sel_ratio)).max(0.05)
+                        };
+                        (r, 0.12 + 1.40 * sel_ratio)
+                    } else {
+                        // VenturiLaminar shines when `sel_ratio > thresh`!
+                        let r = if sel_ratio > thresh {
+                            0.85 + 0.15 * sel_ratio
+                        } else {
+                            0.30 + 0.25 * (sel_ratio / thresh)
+                        };
+                        (r, 1.0)
+                    };
+                    router.update(arm, reward, cost);
+                }
+                Ok(st)
+            }
+            Err(e) if !is_jsonc_candidate(bytes) => Err(e),
+            Err(_) => {
+                if CHECK_UTF8 {
+                    self.execute_bytes(bytes, on_batch)
+                } else {
+                    let s = unsafe { core::str::from_utf8_unchecked(bytes) };
+                    self.execute(s, on_batch)
+                }
+            }
+        }
+    }
+
     /// Execute the adaptive query sequentially on raw UTF-8 `&[u8]`, rejecting non-matching
     /// documents via single-pass fused Tesla before Rule 0 (`is_jsonc_candidate` / `to_vec` /
     /// `strip_jsonc_in_place` / Stage-1) whenever sound, and falling back to JSONC normalization
@@ -1543,5 +1829,50 @@ mod tests {
             Some(EngineRoute::TeslaDiode { predicate_idx: 0 })
         );
         assert_eq!(got_jc_ids, exp_jc_ids);
+
+        // Online KantorovichUcb1Router regime-shift adaptation (sparse -> dense -> sparse, 0 pilot lines!)
+        let mut router = q_err.new_router();
+        let mut sparse_chunk = String::new();
+        for i in 0..200u64 {
+            let st = if i == 99 { "error" } else { "ok" };
+            let _ = writeln!(
+                sparse_chunk,
+                "{{\"id\":{i},\"status\":\"{st}\",\"msg\":\"x\"}}"
+            );
+        }
+        let mut dense_chunk = String::new();
+        for i in 0..200u64 {
+            let st = if i % 5 == 0 { "ok" } else { "error" };
+            let _ = writeln!(
+                dense_chunk,
+                "{{\"id\":{i},\"status\":\"{st}\",\"msg\":\"x\"}}"
+            );
+        }
+        let mut last_sparse_route = None;
+        for _ in 0..10 {
+            let mut cnt = 0usize;
+            let st = q_err
+                .execute_with_router(&sparse_chunk, &mut router, |_, sel| cnt += sel.count_ones())
+                .unwrap();
+            assert_eq!(cnt, 1);
+            assert_eq!(st.pilot_lines, 0);
+            last_sparse_route = st.route;
+        }
+        assert_eq!(
+            last_sparse_route,
+            Some(EngineRoute::TeslaDiode { predicate_idx: 0 })
+        );
+
+        let mut last_dense_route = None;
+        for _ in 0..16 {
+            let mut cnt = 0usize;
+            let st = q_err
+                .execute_with_router(&dense_chunk, &mut router, |_, sel| cnt += sel.count_ones())
+                .unwrap();
+            assert_eq!(cnt, 160);
+            assert_eq!(st.pilot_lines, 0);
+            last_dense_route = st.route;
+        }
+        assert_eq!(last_dense_route, Some(EngineRoute::VenturiLaminar));
     }
 }

@@ -302,6 +302,115 @@ impl ZoneMap {
             _ => true,
         }
     }
+
+    // --- 3-Valued Kleene Dual-Rail `(may_true, may_false)` ZoneMap Summaries ---
+
+    #[inline]
+    pub fn kleene_u64_eq(&self, t: u64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_u64_eq(t, rc),
+            may_false: self.null_count() > 0
+                || self.int_check(rc, |lo, hi, _| {
+                    !(lo == i128::from(t) && hi == i128::from(t))
+                }),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_u64_gt(&self, t: u64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_u64_gt(t, rc),
+            may_false: self.null_count() > 0 || self.int_check(rc, |lo, _, _| lo <= i128::from(t)),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_u64_between(&self, lo: u64, hi: u64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_u64_between(lo, hi, rc),
+            may_false: self.null_count() > 0
+                || self.int_check(rc, |zlo, zhi, _| {
+                    zlo < i128::from(lo) || zhi > i128::from(hi)
+                }),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_i64_eq(&self, t: i64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_i64_eq(t, rc),
+            may_false: self.null_count() > 0 || self.may_satisfy_i64_ne(t, rc),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_i64_gt(&self, t: i64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_i64_gt(t, rc),
+            may_false: self.null_count() > 0 || self.int_check(rc, |lo, _, _| lo <= i128::from(t)),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_i64_lt(&self, t: i64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_i64_lt(t, rc),
+            may_false: self.null_count() > 0 || self.may_satisfy_i64_ge(t, rc),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_i64_between(&self, lo: i64, hi: i64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_i64_between(lo, hi, rc),
+            may_false: self.null_count() > 0
+                || self.int_check(rc, |zlo, zhi, _| {
+                    zlo < i128::from(lo) || zhi > i128::from(hi)
+                }),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_f64_gt(&self, t: f64, rc: u32) -> crate::bitmask_tape::KleeneBool {
+        let mf = match *self {
+            Self::F64 {
+                min,
+                null_count,
+                has_nan,
+                ..
+            } => null_count > 0 || has_nan || min.is_nan() || min <= t,
+            _ => true,
+        };
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_f64_gt(t, rc),
+            may_false: mf,
+        }
+    }
+
+    #[inline]
+    pub fn kleene_bool_eq(&self, exp: bool) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_bool_eq(exp),
+            may_false: self.null_count() > 0 || self.may_satisfy_bool_eq(!exp),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_dict_eq(&self, needle: &str, row_count: u32) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool {
+            may_true: self.may_satisfy_dict_eq(needle),
+            may_false: self.null_count() > 0 || self.may_satisfy_dict_ne(needle, row_count),
+        }
+    }
+
+    #[inline]
+    pub fn kleene_raw_sigs(
+        &self,
+        queries: &[JsonSig512],
+        row_count: u32,
+    ) -> crate::bitmask_tape::KleeneBool {
+        crate::bitmask_tape::KleeneBool::bloom(self.may_satisfy_raw_sigs(queries, row_count))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -351,6 +460,123 @@ pub struct StripeCatalogEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StripeCatalog {
     pub stripes: Vec<StripeCatalogEntry>,
+}
+
+impl StripeCatalog {
+    /// Soundly evaluate a compiled [`crate::bitmask_tape::BitmaskPredicateTape`] across `ZoneMap`
+    /// stripe summaries using 3-valued Kleene dual-rail logic (`(may_true, may_false)`), returning
+    /// a packed `u64` survivor bitmask (`1` bit per stripe in `self.stripes`) with **0 false
+    /// negatives** across arbitrary nested `NOT`, `AND`, `OR`, `XOR`, and `ITE/MUX`.
+    ///
+    /// When `constraints` prove `tape` unsatisfiable (`PROVEN UNSAT`), short-circuits immediately
+    /// to an all-zero mask without invoking `atom_eval` on any stripe.
+    pub fn eval_zone_map_kleene_tape(
+        &self,
+        tape: &crate::bitmask_tape::BitmaskPredicateTape,
+        constraints: Option<&crate::bitmask_tape::PredicateConstraints<'_>>,
+        mut atom_eval: impl FnMut(u32, &StripeCatalogEntry) -> crate::bitmask_tape::KleeneBool,
+    ) -> Vec<u64> {
+        let n_stripes = self.stripes.len();
+        let n_words = n_stripes.div_ceil(64);
+        let mut out = vec![0u64; n_words];
+        if n_stripes == 0 {
+            return out;
+        }
+        let default_c = crate::bitmask_tape::PredicateConstraints::default();
+        if tape.is_unsat_with_constraints(constraints.unwrap_or(&default_c)) {
+            return out;
+        }
+        if let Some(k) = tape.out.is_const() {
+            if k {
+                out.fill(u64::MAX);
+                let rem = n_stripes & 63;
+                if rem != 0 {
+                    *out.last_mut().unwrap() &= (1u64 << rem) - 1;
+                }
+            }
+            return out;
+        }
+
+        let n_vars = tape.vars as usize;
+        let need = tape.total_regs().max(1);
+        let mut mt_512 = vec![[0u64; 8]; n_vars];
+        let mut mf_512 = vec![[0u64; 8]; n_vars];
+        let mut rmt_512 = vec![[0u64; 8]; need];
+        let mut rmf_512 = vec![[0u64; 8]; need];
+        let mut in_64 = vec![crate::bitmask_tape::KleeneMask64::default(); n_vars];
+        let mut regs_64 = vec![crate::bitmask_tape::KleeneMask64::default(); need];
+
+        let mut w = 0usize;
+        while w + 8 <= n_words {
+            for a in 0..n_vars {
+                mt_512[a] = [0u64; 8];
+                mf_512[a] = [0u64; 8];
+                for sub in 0..8 {
+                    let base = (w + sub) * 64;
+                    let (mut mt, mut mf) = (0u64, 0u64);
+                    for b in 0..64 {
+                        let kb = atom_eval(a as u32, &self.stripes[base + b]);
+                        if kb.may_true {
+                            mt |= 1u64 << b;
+                        }
+                        if kb.may_false {
+                            mf |= 1u64 << b;
+                        }
+                    }
+                    mt_512[a][sub] = mt;
+                    mf_512[a][sub] = mf;
+                }
+            }
+            let (res_mt, _) =
+                tape.eval_kleene_u64x8_with_scratch(&mt_512, &mf_512, &mut rmt_512, &mut rmf_512);
+            out[w..w + 8].copy_from_slice(&res_mt);
+            w += 8;
+        }
+        while w < n_words {
+            let base = w * 64;
+            let valid = (n_stripes - base).min(64);
+            let tail = if valid == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid) - 1
+            };
+            for (a, slot) in in_64.iter_mut().enumerate() {
+                let (mut mt, mut mf) = (0u64, 0u64);
+                for b in 0..valid {
+                    let kb = atom_eval(a as u32, &self.stripes[base + b]);
+                    if kb.may_true {
+                        mt |= 1u64 << b;
+                    }
+                    if kb.may_false {
+                        mf |= 1u64 << b;
+                    }
+                }
+                *slot = crate::bitmask_tape::KleeneMask64 {
+                    may_true: mt,
+                    may_false: mf,
+                };
+            }
+            out[w] = tape
+                .eval_kleene_u64_with_scratch(&in_64, &mut regs_64)
+                .may_true
+                & tail;
+            w += 1;
+        }
+        out
+    }
+
+    /// Convenience wrapper over [`StripeCatalog::eval_zone_map_kleene_tape`] for one-sided
+    /// `may_satisfy` closures (conservatively treating `may_false = true` so `NOT`/`XOR`/`ITE`
+    /// never drop matching rows).
+    pub fn eval_zone_map_tape(
+        &self,
+        tape: &crate::bitmask_tape::BitmaskPredicateTape,
+        mut atom_may_satisfy: impl FnMut(u32, &StripeCatalogEntry) -> bool,
+    ) -> Vec<u64> {
+        self.eval_zone_map_kleene_tape(tape, None, |slot, entry| {
+            crate::bitmask_tape::KleeneBool::bloom(atom_may_satisfy(slot, entry))
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

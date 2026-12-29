@@ -101,6 +101,7 @@ macro_rules! impl_num_accessors {
     };
 }
 pub(crate) use {dispatch_arch, impl_methods, impl_num_accessors};
+pub mod bitmask_tape;
 pub(crate) mod bpath_prim;
 pub(crate) mod byte_scan;
 pub mod codec;
@@ -111,6 +112,7 @@ pub mod error;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod fuzzkit;
+pub mod geo_exact;
 #[cfg(any(feature = "graph", feature = "graph-simd"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "graph", feature = "graph-simd"))))]
 pub mod graph;
@@ -146,11 +148,22 @@ pub mod value;
 #[cfg_attr(docsrs, doc(cfg(feature = "venturi")))]
 pub mod venturi;
 pub mod writer;
+pub use bitmask_tape::{
+    BitmaskPredicate, BitmaskPredicateTape, IteDag, IteNode, KleeneBool, KleeneMask64,
+    Op as BitmaskOp, PredicateConstraints, TermId, Val as BitmaskVal,
+};
+pub use bpath_prim::{EpochSparseMap, OCC3_SLOTS, Occ3Tree};
 pub use codec::{
     CodecError, CodecReader, CodecWriter, IgnoredAny, JsonDeserialize, JsonMapKey,
     JsonMapKeyEncode, JsonSerialize, MapKeyStr, RawJson,
 };
 pub use error::{ErrorCategory, JsonError, JsonResult};
+pub use geo_exact::{
+    GjkCert2D, GjkPolytopeCert3D, SimplexCache48, StackExpansion, det2_sign_exact, dot3_sign_exact,
+    orient2d_sign_exact, orient3d_sign_exact, point_in_polygon_exact, segments_intersect_exact,
+    sv_gjk_convex_polygons_2d, sv_gjk_polytope_box_certify_3d, triple_sign_exact,
+    verify_polytope_box_cert_3d,
+};
 #[cfg(any(feature = "graph", feature = "graph-simd"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "graph", feature = "graph-simd"))))]
 pub use graph::{

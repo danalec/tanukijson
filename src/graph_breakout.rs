@@ -17,9 +17,11 @@ use super::backend::{BpathError, CsrGraph, Edge};
 use super::graph_ext;
 use core::f64::consts::PI;
 
-/// 2-bit threshold horizon bitmasks (`ge_cap`, `gt_cap`) with PAWS constraint weighting.
+/// 2-bit threshold horizon bitmasks (`ge_cap`, `gt_cap`) with hierarchical `Occ3`-style 64-ary
+/// summary words (`gt_occ1`, `wt_gt1`, `wt_occ1`) and PAWS constraint weighting.
 ///
-/// Uses multi-word `Vec<u64>` masks scaling to arbitrary arc/constraint counts.
+/// Violations, PAWS weight bumps, and weight decay all execute in strictly sublinear
+/// $O(|\text{active}|)$ time via two-level `tzcnt` jumps instead of $O(|E|)$ linear sweeps.
 #[derive(Debug, Clone)]
 pub struct HorizonVPAWS {
     pub cap: Vec<i64>,
@@ -27,6 +29,9 @@ pub struct HorizonVPAWS {
     pub weight: Vec<i64>,
     pub ge_cap: Vec<u64>,
     pub gt_cap: Vec<u64>,
+    gt_occ1: Vec<u64>,
+    wt_gt1: Vec<u64>,
+    wt_occ1: Vec<u64>,
     pub raw_excess: i64,
     pub weighted_excess: i64,
 }
@@ -39,12 +44,16 @@ impl HorizonVPAWS {
         }
         let n = caps.len();
         let words = n.div_ceil(64);
+        let occ1_len = words.div_ceil(64);
         let mut hv = Self {
             cap: caps,
             load: vec![0; n],
             weight: vec![1; n],
             ge_cap: vec![0; words],
             gt_cap: vec![0; words],
+            gt_occ1: vec![0; occ1_len],
+            wt_gt1: vec![0; words],
+            wt_occ1: vec![0; occ1_len],
             raw_excess: 0,
             weighted_excess: 0,
         };
@@ -75,17 +84,19 @@ impl HorizonVPAWS {
         }
         self.ge_cap.fill(0);
         self.gt_cap.fill(0);
+        self.gt_occ1.fill(0);
         self.raw_excess = 0;
         self.weighted_excess = 0;
         for (r, &ld) in loads.iter().enumerate() {
             self.load[r] = ld;
             let ex = ld - self.cap[r];
             if ex >= 0 {
-                let w = r / 64;
-                let bit = 1u64 << (r % 64);
+                let w = r >> 6;
+                let bit = 1u64 << (r & 63);
                 self.ge_cap[w] |= bit;
                 if ex > 0 {
                     self.gt_cap[w] |= bit;
+                    self.gt_occ1[w >> 6] |= 1u64 << (w & 63);
                     self.raw_excess += ex;
                     self.weighted_excess += ex * self.weight[r];
                 }
@@ -117,8 +128,8 @@ impl HorizonVPAWS {
             self.load[r] = new_ld;
             self.raw_excess += diff;
             self.weighted_excess += diff * self.weight[r];
-            let w = r / 64;
-            let bit = 1u64 << (r % 64);
+            let w = r >> 6;
+            let bit = 1u64 << (r & 63);
             if new_ex >= 0 {
                 self.ge_cap[w] |= bit;
             } else {
@@ -126,44 +137,86 @@ impl HorizonVPAWS {
             }
             if new_ex > 0 {
                 self.gt_cap[w] |= bit;
+                self.gt_occ1[w >> 6] |= 1u64 << (w & 63);
             } else {
-                self.gt_cap[w] &= !bit;
+                let nw = self.gt_cap[w] & !bit;
+                self.gt_cap[w] = nw;
+                if nw == 0 {
+                    self.gt_occ1[w >> 6] &= !(1u64 << (w & 63));
+                }
             }
         }
     }
 
+    /// Sublinear $O(|\text{violated}|)$ extraction of strictly congested constraint indices (`load > cap`).
     pub fn collect_violated(&self) -> Vec<usize> {
         let mut out = Vec::new();
-        for (w, &word) in self.gt_cap.iter().enumerate() {
-            let mut m = word;
-            while m != 0 {
-                let tz = m.trailing_zeros() as usize;
-                out.push(w * 64 + tz);
-                m &= m - 1;
+        for (o1, &m1_init) in self.gt_occ1.iter().enumerate() {
+            let mut m1 = m1_init;
+            while m1 != 0 {
+                let b1 = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                let w = (o1 << 6) | b1;
+                let mut m0 = self.gt_cap[w];
+                while m0 != 0 {
+                    let tz = m0.trailing_zeros() as usize;
+                    out.push((w << 6) | tz);
+                    m0 &= m0 - 1;
+                }
             }
         }
         out
     }
 
+    /// Sublinear $O(|\text{active}|)$ PAWS weight bump and optional weight decay.
     pub fn paws_bump(&mut self, max_weight: i64, decay: bool) {
-        for (w, &word) in self.gt_cap.iter().enumerate() {
-            let mut m = word;
-            while m != 0 {
-                let r = w * 64 + m.trailing_zeros() as usize;
-                m &= m - 1;
-                if self.weight[r] < max_weight {
-                    self.weight[r] += 1;
-                    self.weighted_excess += self.load[r] - self.cap[r];
+        for (o1, &m1_init) in self.gt_occ1.iter().enumerate() {
+            let mut m1 = m1_init;
+            while m1 != 0 {
+                let b1 = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                let w = (o1 << 6) | b1;
+                let mut m0 = self.gt_cap[w];
+                while m0 != 0 {
+                    let b0 = m0.trailing_zeros() as usize;
+                    m0 &= m0 - 1;
+                    let r = (w << 6) | b0;
+                    if self.weight[r] < max_weight {
+                        self.weight[r] += 1;
+                        self.weighted_excess += self.load[r] - self.cap[r];
+                        if self.weight[r] > 1 {
+                            self.wt_gt1[w] |= 1u64 << b0;
+                            self.wt_occ1[o1] |= 1u64 << b1;
+                        }
+                    }
                 }
             }
         }
         if decay {
-            for r in 0..self.cap.len() {
-                if self.weight[r] > 1 {
-                    self.weight[r] -= 1;
-                    let ex = self.load[r] - self.cap[r];
-                    if ex > 0 {
-                        self.weighted_excess -= ex;
+            for o1 in 0..self.wt_occ1.len() {
+                let mut m1 = self.wt_occ1[o1];
+                while m1 != 0 {
+                    let b1 = m1.trailing_zeros() as usize;
+                    m1 &= m1 - 1;
+                    let w = (o1 << 6) | b1;
+                    let mut m0 = self.wt_gt1[w];
+                    while m0 != 0 {
+                        let b0 = m0.trailing_zeros() as usize;
+                        m0 &= m0 - 1;
+                        let r = (w << 6) | b0;
+                        if self.weight[r] > 1 {
+                            self.weight[r] -= 1;
+                            let ex = self.load[r] - self.cap[r];
+                            if ex > 0 {
+                                self.weighted_excess -= ex;
+                            }
+                            if self.weight[r] == 1 {
+                                self.wt_gt1[w] &= !(1u64 << b0);
+                            }
+                        }
+                    }
+                    if self.wt_gt1[w] == 0 {
+                        self.wt_occ1[o1] &= !(1u64 << b1);
                     }
                 }
             }

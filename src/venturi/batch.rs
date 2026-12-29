@@ -157,6 +157,64 @@ impl SelectionMask {
         }
     }
 
+    /// Evaluate a compiled [`crate::bitmask_tape::BitmaskPredicateTape`] branchlessly across
+    /// `atoms` (`SelectionMask` per atom slot) into `self` (`512` rows per `[u64; 8]` step,
+    /// `64` rows per `u64` tail step).
+    pub fn eval_predicate_tape(
+        &mut self,
+        tape: &crate::bitmask_tape::BitmaskPredicateTape,
+        atoms: &[&SelectionMask],
+        len: usize,
+    ) {
+        let n_words = len.div_ceil(64);
+        self.words.clear();
+        self.words.resize(n_words, 0);
+        self.len = len;
+        if len == 0 {
+            return;
+        }
+        if let Some(k) = tape.out.is_const() {
+            if k {
+                self.words.fill(u64::MAX);
+                self.trim_tail();
+            }
+            return;
+        }
+        let n_vars = tape.vars as usize;
+        let need = tape.total_regs().max(1);
+        let mut in_512 = vec![[0u64; 8]; n_vars];
+        let mut in_64 = vec![0u64; n_vars];
+        let mut regs_512 = vec![[0u64; 8]; need];
+        let mut regs_64 = vec![0u64; need];
+
+        let mut w = 0usize;
+        while w + 8 <= n_words {
+            for (i, slot) in in_512.iter_mut().enumerate() {
+                if let Some(m) = atoms.get(i) {
+                    for (sub, word_slot) in slot.iter_mut().enumerate() {
+                        *word_slot = m.words.get(w + sub).copied().unwrap_or(0);
+                    }
+                } else {
+                    *slot = [0u64; 8];
+                }
+            }
+            let out = tape.eval_u64x8_with_scratch(&in_512, &mut regs_512);
+            self.words[w..w + 8].copy_from_slice(&out);
+            w += 8;
+        }
+        while w < n_words {
+            for (i, slot) in in_64.iter_mut().enumerate() {
+                *slot = atoms
+                    .get(i)
+                    .and_then(|m| m.words.get(w).copied())
+                    .unwrap_or(0);
+            }
+            self.words[w] = tape.eval_u64_with_scratch(&in_64, &mut regs_64);
+            w += 1;
+        }
+        self.trim_tail();
+    }
+
     /// Evaluate `strike_masks` across all rows simultaneously using `bpath-rs v0.5.0`'s vertical
     /// 4-to-3 Carry-Save Adder (`csa64_horizon_sieve_batch`), returning the exact [`SelectionMask`]
     /// of active rows that incur `<= max_violations` strikes (`9` bitwise ops per 4 masks across

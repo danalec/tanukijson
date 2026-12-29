@@ -1113,6 +1113,9 @@ impl PackStore {
             PruneMode::Fuzzy(q, max_miss) => {
                 prune_by_ngram_fuzzy_soa(active, &self.manifest.ngrams, q, max_miss)
             }
+            PruneMode::KleeneTape(tape, qs, c) => {
+                tape.prune_doc_sigs512_kleene(active, &self.manifest.ngrams, qs, c)
+            }
         };
         if kept.is_empty() {
             return Ok((
@@ -1360,6 +1363,24 @@ impl PackStore {
         )
     }
 
+    /// Soundly prune `.tvj` documents via a compiled [`crate::bitmask_tape::BitmaskPredicateTape`]
+    /// using Kleene dual-rail Bloom semantics (`0` false negatives under `NOT`/`XOR`/`ITE`,
+    /// short-circuiting to `0` bytes read when `constraints` prove `UNSAT`).
+    pub fn query_predicate_tape<T, F: FnMut(&str, &DocMeta, &mut ParserScratch) -> Option<T>>(
+        &self,
+        tape: &crate::bitmask_tape::BitmaskPredicateTape,
+        atom_queries: &[JsonSig512],
+        constraints: Option<&crate::bitmask_tape::PredicateConstraints<'_>>,
+        prefilter: Option<&NibblePrefilter>,
+        per_doc: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        self.query_mode(
+            PruneMode::KleeneTape(tape, atom_queries, constraints),
+            prefilter,
+            per_doc,
+        )
+    }
+
     pub fn block_query<T, F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>>(
         &self,
         query_sig: Option<&JsonSig512>,
@@ -1451,6 +1472,28 @@ impl PackStore {
             per_line,
         )
     }
+
+    /// Soundly prune `.tvj` NDJSON blocks via a compiled
+    /// [`crate::bitmask_tape::BitmaskPredicateTape`] using Kleene dual-rail Bloom semantics
+    /// (`0` false negatives under `NOT`/`XOR`/`ITE`, short-circuiting to `0` bytes read when
+    /// `constraints` prove `UNSAT`).
+    pub fn block_query_predicate_tape<
+        T,
+        F: FnMut(&str, usize, &DocMeta, &mut ParserScratch) -> Option<T>,
+    >(
+        &self,
+        tape: &crate::bitmask_tape::BitmaskPredicateTape,
+        atom_queries: &[JsonSig512],
+        constraints: Option<&crate::bitmask_tape::PredicateConstraints<'_>>,
+        mask: Option<&JsonMask>,
+        per_line: F,
+    ) -> Result<(Vec<T>, PackQueryStats), PackError> {
+        self.block_query_mode(
+            PruneMode::KleeneTape(tape, atom_queries, constraints),
+            mask,
+            per_line,
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1459,4 +1502,9 @@ enum PruneMode<'a> {
     Conj(&'a [JsonSig512]),
     Quorum(&'a [JsonSig512], usize),
     Fuzzy(&'a JsonSig512, u32),
+    KleeneTape(
+        &'a crate::bitmask_tape::BitmaskPredicateTape,
+        &'a [JsonSig512],
+        Option<&'a crate::bitmask_tape::PredicateConstraints<'a>>,
+    ),
 }

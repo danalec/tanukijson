@@ -2370,6 +2370,377 @@ pub(crate) fn coalesce_extents_dag(
     groups
 }
 
+// ============================================================================
+// 11. Sublinear `bpath-qft` Frontier Containers: `Occ3Tree` & `EpochSparseMap`
+// ============================================================================
+
+/// Number of addressable slots in a single [`Occ3Tree`] (`64^3 = 262,144`).
+pub const OCC3_SLOTS: usize = 262_144;
+const OCC3_W0: usize = 4_096;
+const OCC3_W1: usize = 64;
+
+/// 3-level 64-ary bit-occupancy and dual-hole priority tree (`262,144` slots in `33.3 KiB` L1
+/// cache, ported from `bpath-qft` `BPOcc3Tree`).
+///
+/// Supports $O(1)$ branch-minimal `set`, `clear`, `test`, `min`, `max`, `pop_min`, `next_from`,
+/// `next_hole_from`, and sparse zero-`memset` [`Occ3Tree::clear_all_fast`] (touching only the
+/// occupied `occ1` / `occ0` words instead of zeroing `32 KiB`).
+#[derive(Clone, Debug)]
+pub struct Occ3Tree {
+    occ2: u64,
+    occ1: [u64; OCC3_W1],
+    occ0: alloc::boxed::Box<[u64; OCC3_W0]>,
+    hole2: u64,
+    hole1: [u64; OCC3_W1],
+}
+
+impl Default for Occ3Tree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Occ3Tree {
+    /// Allocate a fresh empty [`Occ3Tree`] (`occ == 0`, all holes available).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            occ2: 0,
+            occ1: [0u64; OCC3_W1],
+            occ0: alloc::boxed::Box::new([0u64; OCC3_W0]),
+            hole2: u64::MAX,
+            hole1: [u64::MAX; OCC3_W1],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.occ2 == 0
+    }
+
+    /// Insert `slot` (`< 262,144`, clamped if larger) in $O(1)$ register ops.
+    #[inline]
+    pub fn set(&mut self, slot: u32) {
+        let s = (slot as usize).min(OCC3_SLOTS - 1);
+        let w0 = s >> 6;
+        let w1 = s >> 12;
+        let m0 = 1u64 << (s & 63);
+        let m1 = 1u64 << (w0 & 63);
+        let m2 = 1u64 << w1;
+
+        let nw0 = self.occ0[w0] | m0;
+        self.occ0[w0] = nw0;
+        self.occ1[w1] |= m1;
+        self.occ2 |= m2;
+
+        if nw0 == u64::MAX {
+            let nh1 = self.hole1[w1] & !m1;
+            self.hole1[w1] = nh1;
+            if nh1 == 0 {
+                self.hole2 &= !m2;
+            }
+        }
+    }
+
+    /// Remove `slot` (`< 262,144`, clamped if larger) in $O(1)$ register ops.
+    #[inline]
+    pub fn clear(&mut self, slot: u32) {
+        let s = (slot as usize).min(OCC3_SLOTS - 1);
+        let w0 = s >> 6;
+        let w1 = s >> 12;
+        let m0 = 1u64 << (s & 63);
+        let m1 = 1u64 << (w0 & 63);
+        let m2 = 1u64 << w1;
+
+        let nw0 = self.occ0[w0] & !m0;
+        self.occ0[w0] = nw0;
+        self.hole1[w1] |= m1;
+        self.hole2 |= m2;
+
+        if nw0 == 0 {
+            let no1 = self.occ1[w1] & !m1;
+            self.occ1[w1] = no1;
+            if no1 == 0 {
+                self.occ2 &= !m2;
+            }
+        }
+    }
+
+    /// Test whether `slot` (`< 262,144`) is currently set.
+    #[inline]
+    #[must_use]
+    pub fn test(&self, slot: u32) -> bool {
+        let s = slot as usize;
+        s < OCC3_SLOTS && ((self.occ0[s >> 6] >> (s & 63)) & 1) != 0
+    }
+
+    /// Minimum set slot in $O(1)$ (3 `tzcnt` ops), or `None` if empty.
+    #[inline]
+    #[must_use]
+    pub fn min(&self) -> Option<u32> {
+        if self.occ2 == 0 {
+            return None;
+        }
+        let w1 = self.occ2.trailing_zeros() as usize;
+        let b1 = self.occ1[w1].trailing_zeros() as usize;
+        let w0 = (w1 << 6) | b1;
+        Some(((w0 << 6) as u32) | self.occ0[w0].trailing_zeros())
+    }
+
+    /// Maximum set slot in $O(1)$ (3 `lzcnt` ops), or `None` if empty.
+    #[inline]
+    #[must_use]
+    pub fn max(&self) -> Option<u32> {
+        if self.occ2 == 0 {
+            return None;
+        }
+        let w1 = 63 - (self.occ2.leading_zeros() as usize);
+        let b1 = 63 - (self.occ1[w1].leading_zeros() as usize);
+        let w0 = (w1 << 6) | b1;
+        let b0 = 63 - self.occ0[w0].leading_zeros();
+        Some(((w0 << 6) as u32) | b0)
+    }
+
+    /// Atomically extract and clear the minimum set slot in $O(1)$.
+    #[inline]
+    pub fn pop_min(&mut self) -> Option<u32> {
+        let m = self.min()?;
+        self.clear(m);
+        Some(m)
+    }
+
+    /// Smallest set slot `>= start_slot` in $O(1)$, or `None` if none exists.
+    #[inline]
+    #[must_use]
+    pub fn next_from(&self, start_slot: u32) -> Option<u32> {
+        let s = start_slot as usize;
+        if s >= OCC3_SLOTS || self.occ2 == 0 {
+            return None;
+        }
+        let w0 = s >> 6;
+        let m0 = self.occ0[w0] & (u64::MAX << (s & 63));
+        if m0 != 0 {
+            return Some(((w0 << 6) as u32) | m0.trailing_zeros());
+        }
+        let w1 = w0 >> 6;
+        let next_b1 = (w0 & 63) + 1;
+        if next_b1 < 64 {
+            let m1 = self.occ1[w1] & (u64::MAX << next_b1);
+            if m1 != 0 {
+                let nw0 = (w1 << 6) | (m1.trailing_zeros() as usize);
+                return Some(((nw0 << 6) as u32) | self.occ0[nw0].trailing_zeros());
+            }
+        }
+        if w1 + 1 < 64 {
+            let m2 = self.occ2 & (u64::MAX << (w1 + 1));
+            if m2 != 0 {
+                let nw1 = m2.trailing_zeros() as usize;
+                let nw0 = (nw1 << 6) | (self.occ1[nw1].trailing_zeros() as usize);
+                return Some(((nw0 << 6) as u32) | self.occ0[nw0].trailing_zeros());
+            }
+        }
+        None
+    }
+
+    /// Smallest **unset** slot (hole) `>= start_slot` in $O(1)$, or `None` if `[start_slot..262144)` is full.
+    #[inline]
+    #[must_use]
+    pub fn next_hole_from(&self, start_slot: u32) -> Option<u32> {
+        let s = start_slot as usize;
+        if s >= OCC3_SLOTS || self.hole2 == 0 {
+            return None;
+        }
+        let w0 = s >> 6;
+        let h0 = (!self.occ0[w0]) & (u64::MAX << (s & 63));
+        if h0 != 0 {
+            return Some(((w0 << 6) as u32) | h0.trailing_zeros());
+        }
+        let w1 = w0 >> 6;
+        let next_b1 = (w0 & 63) + 1;
+        if next_b1 < 64 {
+            let h1 = self.hole1[w1] & (u64::MAX << next_b1);
+            if h1 != 0 {
+                let nw0 = (w1 << 6) | (h1.trailing_zeros() as usize);
+                return Some(((nw0 << 6) as u32) | (!self.occ0[nw0]).trailing_zeros());
+            }
+        }
+        if w1 + 1 < 64 {
+            let h2 = self.hole2 & (u64::MAX << (w1 + 1));
+            if h2 != 0 {
+                let nw1 = h2.trailing_zeros() as usize;
+                let nw0 = (nw1 << 6) | (self.hole1[nw1].trailing_zeros() as usize);
+                return Some(((nw0 << 6) as u32) | (!self.occ0[nw0]).trailing_zeros());
+            }
+        }
+        None
+    }
+
+    /// Sparse zero-`memset` reset: walks only active bits in `occ2` and `occ1`, resetting the tree
+    /// in $O(|\text{active words}|)$ instead of clearing all `32 KiB` of `occ0`.
+    #[inline]
+    pub fn clear_all_fast(&mut self) {
+        let mut m2 = self.occ2;
+        self.occ2 = 0;
+        self.hole2 = u64::MAX;
+        while m2 != 0 {
+            let w1 = m2.trailing_zeros() as usize;
+            m2 &= m2 - 1;
+            let mut m1 = self.occ1[w1];
+            self.occ1[w1] = 0;
+            self.hole1[w1] = u64::MAX;
+            while m1 != 0 {
+                let b1 = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                self.occ0[(w1 << 6) | b1] = 0;
+            }
+        }
+    }
+}
+
+/// Power-of-two open-addressed `u64 -> u64` hash table with 32-bit epoch generation stamps
+/// (`O(1)` virtual clear with zero `memset`, ported from `bpath-qft` `BPEpochSparseMap`).
+#[derive(Clone, Debug)]
+pub struct EpochSparseMap {
+    mask: usize,
+    epoch: u32,
+    stamp: Vec<u32>,
+    keys: Vec<u64>,
+    vals: Vec<u64>,
+}
+
+impl EpochSparseMap {
+    /// Create a map with capacity rounded up to a power of two (`>= 8`).
+    #[must_use]
+    pub fn with_capacity(min_cap: usize) -> Self {
+        let cap = min_cap.max(8).next_power_of_two();
+        Self {
+            mask: cap - 1,
+            epoch: 1,
+            stamp: vec![0u32; cap],
+            keys: vec![0u64; cap],
+            vals: vec![0u64; cap],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.mask + 1
+    }
+
+    /// Advance the active epoch, logically clearing all entries in $O(1)$ (zero `memset` except on
+    /// `u32::MAX` wraparound once every $4.29 \times 10^9$ epochs).
+    #[inline]
+    pub fn next_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+
+    #[inline(always)]
+    fn hash_key(mut k: u64) -> usize {
+        k ^= k >> 30;
+        k = k.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        k ^= k >> 27;
+        k = k.wrapping_mul(0x94D0_49BB_1331_11EB);
+        (k ^ (k >> 31)) as usize
+    }
+
+    /// Look up `key` in the current epoch.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, key: u64) -> Option<u64> {
+        let mut slot = Self::hash_key(key) & self.mask;
+        for _ in 0..=self.mask {
+            let st = self.stamp[slot];
+            if st != self.epoch {
+                return None;
+            }
+            if self.keys[slot] == key {
+                return Some(self.vals[slot]);
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        None
+    }
+
+    /// Insert or overwrite `(key, val)` in the current epoch.
+    #[inline]
+    pub fn put(&mut self, key: u64, val: u64) {
+        let mut slot = Self::hash_key(key) & self.mask;
+        for _ in 0..=self.mask {
+            if self.stamp[slot] != self.epoch {
+                self.stamp[slot] = self.epoch;
+                self.keys[slot] = key;
+                self.vals[slot] = val;
+                return;
+            }
+            if self.keys[slot] == key {
+                self.vals[slot] = val;
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        self.grow();
+        self.put(key, val);
+    }
+
+    /// Insert `(cost, payload)` packed as `((cost as u64) << 32) | (payload as u64)` iff `key` is
+    /// absent or `cost` strictly improves the existing upper-32-bit cost; returns `true` if updated.
+    #[inline]
+    pub fn put_min_u32(&mut self, key: u64, cost: u32, payload: u32) -> bool {
+        let packed = (u64::from(cost) << 32) | u64::from(payload);
+        let mut slot = Self::hash_key(key) & self.mask;
+        for _ in 0..=self.mask {
+            if self.stamp[slot] != self.epoch {
+                self.stamp[slot] = self.epoch;
+                self.keys[slot] = key;
+                self.vals[slot] = packed;
+                return true;
+            }
+            if self.keys[slot] == key {
+                let prev_cost = (self.vals[slot] >> 32) as u32;
+                if cost < prev_cost {
+                    self.vals[slot] = packed;
+                    return true;
+                }
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        self.grow();
+        self.put_min_u32(key, cost, payload)
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.mask + 1) * 2;
+        let new_mask = new_cap - 1;
+        let mut n_stamp = vec![0u32; new_cap];
+        let mut n_keys = vec![0u64; new_cap];
+        let mut n_vals = vec![0u64; new_cap];
+        for i in 0..=self.mask {
+            if self.stamp[i] == self.epoch {
+                let k = self.keys[i];
+                let mut s = Self::hash_key(k) & new_mask;
+                while n_stamp[s] == self.epoch {
+                    s = (s + 1) & new_mask;
+                }
+                n_stamp[s] = self.epoch;
+                n_keys[s] = k;
+                n_vals[s] = self.vals[i];
+            }
+        }
+        self.mask = new_mask;
+        self.stamp = n_stamp;
+        self.keys = n_keys;
+        self.vals = n_vals;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2656,6 +3027,70 @@ mod tests {
                 }
                 assert_eq!(pop, ref_pop);
                 assert_eq!(surv_out[words_per_row], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn occ3_tree_and_epoch_sparse_map_differential_oracle() {
+        use alloc::collections::{BTreeMap, BTreeSet};
+
+        let mut tree = Occ3Tree::new();
+        let mut bset: BTreeSet<u32> = BTreeSet::new();
+        let mut seed = 0x0CC3_7BEE_2026_1229u64;
+        let next_rnd = |st: &mut u64| -> u64 {
+            *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for step in 0..800usize {
+            let slot = (next_rnd(&mut seed) as u32) % (OCC3_SLOTS as u32);
+            if step % 3 != 2 {
+                tree.set(slot);
+                bset.insert(slot);
+            } else {
+                tree.clear(slot);
+                bset.remove(&slot);
+            }
+            assert_eq!(tree.min(), bset.first().copied());
+            assert_eq!(tree.max(), bset.last().copied());
+            let probe = (next_rnd(&mut seed) as u32) % (OCC3_SLOTS as u32);
+            assert_eq!(tree.test(probe), bset.contains(&probe));
+            assert_eq!(tree.next_from(probe), bset.range(probe..).next().copied());
+        }
+
+        // Fill a contiguous 130-slot run `[0..130)` and check `next_hole_from(0) == Some(130)`!
+        tree.clear_all_fast();
+        assert!(tree.is_empty());
+        assert_eq!(tree.min(), None);
+        for s in 0..130u32 {
+            tree.set(s);
+        }
+        assert_eq!(tree.next_hole_from(0), Some(130));
+        tree.clear(64);
+        assert_eq!(tree.next_hole_from(0), Some(64));
+        assert_eq!(tree.pop_min(), Some(0));
+        assert_eq!(tree.min(), Some(1));
+
+        // EpochSparseMap O(1) virtual reset & put_min_u32
+        let mut sm = EpochSparseMap::with_capacity(16);
+        let mut ref_m: BTreeMap<u64, u32> = BTreeMap::new();
+        for epoch in 0..5 {
+            sm.next_epoch();
+            ref_m.clear();
+            assert_eq!(sm.get(42), None);
+            for _ in 0..60 {
+                let k = next_rnd(&mut seed) % 32;
+                let cost = (next_rnd(&mut seed) % 1000) as u32;
+                let improved = ref_m.get(&k).is_none_or(|&old| cost < old);
+                if improved {
+                    ref_m.insert(k, cost);
+                }
+                assert_eq!(sm.put_min_u32(k, cost, epoch), improved);
+                assert_eq!(sm.get(k).map(|v| (v >> 32) as u32), ref_m.get(&k).copied());
             }
         }
     }
