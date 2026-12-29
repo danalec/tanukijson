@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, windows-2022]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,7 +72,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown, i686-unknown-linux-gnu, x86_64-unknown-none, aarch64-unknown-none
+          targets: wasm32-unknown-unknown, i686-unknown-linux-gnu, x86_64-unknown-none, aarch64-unknown-none, aarch64-apple-darwin, x86_64-apple-darwin
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -89,6 +89,10 @@ jobs:
         run: |
           cargo clippy --no-default-features --features dom,query --lib --target x86_64-unknown-none -- -D warnings
           cargo clippy --no-default-features --features dom,query --lib --target aarch64-unknown-none -- -D warnings
+      - name: Clippy (macOS Darwin aarch64 & x86_64)
+        run: |
+          cargo clippy --all-features --lib --target aarch64-apple-darwin -- -D warnings
+          cargo clippy --all-features --lib --target x86_64-apple-darwin -- -D warnings
       - name: Clippy (wasm32-unknown-unknown)
         run: cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
       - name: Clippy (wasm32 +simd128)
