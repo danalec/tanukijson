@@ -4,6 +4,7 @@ version = "0.10.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Dan Alec <danalec@gmail.com>"]
+# Dual-licensed: AGPL-3.0-only (LICENSE) or Commercial (LICENSE-COMMERCIAL.md); SPDX kept valid for crates.io.
 license = "AGPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/danalec/tanukijson"
@@ -14,6 +15,7 @@ categories = ["encoding", "parser-implementations"]
 include = [
     "/Cargo.toml",
     "/LICENSE",
+    "/LICENSE-COMMERCIAL.md",
     "/COPYING",
     "/NOTICE",
     "/README.md",

@@ -12,7 +12,7 @@
   <a href="https://github.com/danalec/tanukijson/actions/workflows/ci.yml"><img src="https://github.com/danalec/tanukijson/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://crates.io/crates/tanukijson"><img src="https://img.shields.io/crates/v/tanukijson.svg" alt="crates.io" /></a>
   <a href="https://docs.rs/tanukijson"><img src="https://docs.rs/tanukijson/badge.svg" alt="docs.rs" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg" alt="License: AGPL-3.0 + Commercial" /></a>
+  <a href="LICENSE-COMMERCIAL.md"><img src="https://img.shields.io/badge/License-AGPL--3.0%20or%20Commercial-blue.svg" alt="License: AGPL-3.0 or Commercial" /></a>
 </p>
 
 Fast, self-contained JSON engine written in **100% zero-third-party-dependency Rust** across every feature combination (`--no-default-features`, `default`, and `--all-features`). At runtime it automatically dispatches the fastest SIMD kernels available on your CPU (AVX-512, AVX2, SSE4.2, ARM64 NEON, WebAssembly `simd128`, or portable 64-bit SWAR) and scales across cores with a built-in `WorkerPool`.
@@ -159,7 +159,7 @@ Fast, self-contained JSON engine written in **100% zero-third-party-dependency R
 
 ## Install
 
-100% zero third-party dependencies across **all** feature combinations (`tanukijson`, `bpath`, and `bpath-simd` are all first-party crates under AGPL-3.0 + Commercial):
+100% zero third-party dependencies across **all** feature combinations (`tanukijson`, `bpath`, and `bpath-simd` are all first-party crates under AGPL-3.0 or Commercial):
 
 ```toml
 # Default (std, dom, query, tesla, venturi, graph-simd -> bpath-simd v0.3.0 + built-in codec)
@@ -253,7 +253,7 @@ Run the self-contained benchmark harness against upstream `simdjson` and `simdjs
 
 ## License
 
-Copyright 2026 Dan Alec. Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) for open-source use, or a **commercial license** for closed-source / proprietary / SaaS deployments (contact `danalec@gmail.com`). See [COPYING](COPYING) and [NOTICE](NOTICE).
+Copyright 2026 Dan Alec. Dual-licensed under **GNU AGPL-3.0-only** ([`LICENSE`](LICENSE)) for open-source use, or a **commercial license** ([`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)) for closed-source / proprietary / SaaS deployments (contact `danalec@gmail.com`). See [COPYING](COPYING) and [NOTICE](NOTICE).
 
 ## Star history
 
